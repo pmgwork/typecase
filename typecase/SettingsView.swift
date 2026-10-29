@@ -20,6 +20,7 @@ private struct GeneralSettingsView: View {
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var updater: AppUpdater
     @StateObject private var loginItem = LoginItemController()
+    @State private var lastUpdateCheckDate: Date?
 
     var body: some View {
         Form {
@@ -58,16 +59,55 @@ private struct GeneralSettingsView: View {
             }
 
             Section {
-                Button(String(localized: "Check for Updates…")) {
-                    updater.checkForUpdates()
+                Toggle(String(localized: "Receive beta updates"), isOn: $updater.receivesBetaUpdates)
+                    .toggleStyle(.switch)
+                Toggle(String(localized: "Automatically check for updates"), isOn: Binding(
+                    get: { updater.automaticallyChecksForUpdates },
+                    set: { updater.setAutomaticallyChecksForUpdates($0) }
+                ))
+                .toggleStyle(.switch)
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(String(localized: "Check for updates"))
+                        if let lastUpdateCheckDate {
+                            Text(String(localized: "Last checked: \(lastUpdateCheckDate.formatted(date: .abbreviated, time: .shortened))"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button(String(localized: "Check Now")) {
+                        updater.checkForUpdates()
+                    }
+                    .disabled(!updater.canCheckForUpdates)
                 }
-                .disabled(!updater.canCheckForUpdates)
+            } header: {
+                Text(String(localized: "Software Update"))
+            } footer: {
+                if !updater.receivesBetaUpdates {
+                    Text(String(localized: "Stable updates are not available yet."))
+                }
+            }
+
+            Section(String(localized: "Information")) {
+                HStack {
+                    Text(String(localized: "Version"))
+                    Spacer()
+                    Text(verbatim: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")
+                        .foregroundStyle(.secondary)
+                }
             }
 
         }
         .formStyle(.grouped)
         .fixedSize(horizontal: false, vertical: true)
         .task { loginItem.refresh() }
+        .task {
+            while !Task.isCancelled {
+                lastUpdateCheckDate = updater.lastUpdateCheckDate
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             // The user may have changed the login item in System Settings.
             loginItem.refresh()
