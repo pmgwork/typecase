@@ -70,6 +70,7 @@ struct typecaseApp: App {
             SettingsView()
                 .environmentObject(settings)
                 .environmentObject(catalog)
+                .environmentObject(updater)
         }
     }
 }

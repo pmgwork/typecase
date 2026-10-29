@@ -18,6 +18,7 @@ struct SettingsView: View {
 
 private struct GeneralSettingsView: View {
     @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var updater: AppUpdater
     @StateObject private var loginItem = LoginItemController()
 
     var body: some View {
@@ -54,6 +55,13 @@ private struct GeneralSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+            }
+
+            Section {
+                Button(String(localized: "Check for Updates…")) {
+                    updater.checkForUpdates()
+                }
+                .disabled(!updater.canCheckForUpdates)
             }
 
         }
@@ -195,4 +203,5 @@ private struct PreviewSettingsView: View {
     SettingsView()
         .environmentObject(AppSettings())
         .environmentObject(FontCatalog())
+        .environmentObject(AppUpdater())
 }
