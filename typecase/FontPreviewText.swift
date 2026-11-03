@@ -13,26 +13,42 @@ struct FontPreviewText: View {
     /// colors, so selection emphasis and appearance changes stay native.
     var backgroundColor: Color? = nil
     var textColor: Color? = nil
+    /// Lists keep every row the height of `lines` lines; the comparison sheet
+    /// lets a short specimen take one line and a long one wrap up to `lines`.
+    var fixedHeight = true
+    /// Stretches the specimen (and its color block) across the available width.
+    var fillsWidth = false
 
     var body: some View {
         if let backgroundColor {
             specimen
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.horizontal, fillsWidth ? 16 : 12)
+                .padding(.vertical, fillsWidth ? 10 : 6)
                 .background(backgroundColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else {
             specimen
         }
     }
 
+    @ViewBuilder
     private var specimen: some View {
-        Text(text)
+        let text = Text(text)
             .font(previewFont)
             .lineLimit(lines)
             .truncationMode(.tail)
             .multilineTextAlignment(.leading)
             .modifier(SpecimenTextColor(color: textColor))
-            .frame(height: size * 1.5 * CGFloat(lines), alignment: .leading)
+        if fixedHeight {
+            text
+                .frame(height: size * 1.5 * CGFloat(lines), alignment: .leading)
+                .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
+        } else {
+            text
+                .lineSpacing(size * 0.3)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: size * 1.5, alignment: .leading)
+                .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
+        }
     }
 
     private var previewFont: Font {

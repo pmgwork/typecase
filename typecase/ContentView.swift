@@ -142,8 +142,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $comparisonVisible) {
             ComparisonView(
-                viewState: viewState,
-                families: viewState.selectedFamilies(catalog: catalog)
+                previewText: viewState.previewText,
+                previewSize: settings.previewSize,
+                entries: viewState.selectedComparisonFaces(catalog: catalog)
             )
         }
         .onReceive(NotificationCenter.default.publisher(for: .addFontFolder)) { _ in
@@ -869,15 +870,107 @@ private struct FontLibraryView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.undoManager) private var environmentUndoManager
     @FocusState private var listFocused: Bool
-    @State private var expandedFamilyID: FontFamily.ID?
+    /// Families whose styles are shown. Several can stay open at once so
+    /// styles of different families can be selected together.
+    @State private var expandedFamilyIDs: Set<FontFamily.ID> = []
+    /// The expanded families drawn as a style list (not variable axes); each of
+    /// their styles is a selectable list row of its own.
+    @State private var styleListFamilyIDs: Set<FontFamily.ID> = []
     @State private var cleanupDuplicates: [FontDuplicate] = []
     @State private var showsDuplicateCleanup = false
     @State private var quickLook = QuickLookController()
 
     private var visibleIDs: [FontFamily.ID] {
         if isMixedSection { return filteredMixedPairs.map(\.selectionID) }
-        return viewState.filter(catalog: catalog, favoritesFirst: settings.favoritesFirst, activatedFirst: settings.activatedFirst)
-            .ids
+        let output = viewState.filter(catalog: catalog, favoritesFirst: settings.favoritesFirst, activatedFirst: settings.activatedFirst)
+        return output.families.flatMap { family in
+            [family.id] + styleRows(of: family).map { StyleSelectionID.make(familyID: family.id, face: $0) }
+        }
+    }
+
+    /// A family's own row; when expanded as a style list, its styles follow
+    /// as rows of their own.
+    private func familyRowView(_ family: FontFamily, among families: [FontFamily]) -> some View {
+        FontFamilyRow(
+            family: family,
+            isExpanded: expandedFamilyIDs.contains(family.id),
+            isUpdatingActivation: catalog.isUpdatingActivation,
+            previewText: settings.effectivePreviewText(for: family, entered: viewState.previewText),
+            previewSize: settings.previewSize,
+            previewTextColor: settings.previewTextColor,
+            isSelected: viewState.selection.contains(family.id),
+            selectionTint: selectionTint,
+            leadsStyleRows: !styleRows(of: family).isEmpty,
+            groupVeilColor: groupVeilColor,
+            isFavorite: catalog.isFavorite(family),
+            variations: settings.variationValues(for: family.faces),
+            toggleExpanded: { toggleExpanded(family) },
+            toggleFavorite: {
+                let targets = viewState.selection.contains(family.id)
+                    ? families.filter { viewState.selection.contains($0.id) }
+                    : [family]
+                catalog.setFavorite(!targets.allSatisfy { catalog.isFavorite($0) }, families: targets)
+            },
+            toggleEnabled: {
+                setEnabled(!family.isEnabled || family.isPartiallyEnabled, families: [family])
+            },
+            loadVariableInfo: { await catalog.variableInfo(for: $0) },
+            setVariation: { value, tag, face in
+                settings.setVariation(value, tag: tag, for: face.postScriptName)
+            },
+            resetVariations: { settings.resetVariations(for: $0.postScriptName) },
+            showsStyleList: { shows in
+                if shows {
+                    styleListFamilyIDs.insert(family.id)
+                } else {
+                    styleListFamilyIDs.remove(family.id)
+                }
+            }
+        )
+            .equatable()
+            .tag(family.id)
+            // A family and its styles read as one group.
+            .listRowSeparator(styleRows(of: family).isEmpty ? .automatic : .hidden, edges: .bottom)
+            // No row inset between a family and its styles, so
+            // the group's veil runs without gaps.
+            .listRowInsets(.bottom, styleRows(of: family).isEmpty ? nil : 0)
+    }
+
+    /// The selectable style rows of an expanded family, below its own row.
+    @ViewBuilder
+    private func styleRowViews(of family: FontFamily) -> some View {
+        let faces = styleRows(of: family)
+        ForEach(faces) { face in
+            let id = StyleSelectionID.make(familyID: family.id, face: face)
+            let isLast = face.id == faces.last?.id
+            FontStyleRow(
+                family: family,
+                face: face,
+                isUpdatingActivation: catalog.isUpdatingActivation,
+                previewText: settings.effectivePreviewText(for: family, entered: viewState.previewText),
+                previewSize: settings.previewSize,
+                previewTextColor: settings.previewTextColor,
+                isSelected: viewState.selection.contains(id),
+                isFamilySelected: viewState.selection.contains(family.id),
+                isLast: isLast,
+                selectionTint: selectionTint,
+                groupVeilColor: groupVeilColor,
+                variations: settings.variationValues(for: face),
+                toggleExpanded: { toggleExpanded(family) },
+                toggleEnabled: { setEnabled(!face.isInstalled, faces: [face], in: family) }
+            )
+            .equatable()
+            .tag(id)
+            .listRowSeparator(.hidden, edges: .top)
+            .listRowSeparator(isLast ? .automatic : .hidden, edges: .bottom)
+            .listRowInsets(isLast ? .top : .vertical, 0)
+        }
+    }
+
+    /// The style rows a family shows below its own row: none while collapsed
+    /// or while it is adjusted on variable axes instead.
+    private func styleRows(of family: FontFamily) -> [FontFace] {
+        expandedFamilyIDs.contains(family.id) && styleListFamilyIDs.contains(family.id) ? family.faces : []
     }
 
     var body: some View {
@@ -890,38 +983,8 @@ private struct FontLibraryView: View {
             } else {
                 List(selection: familySelection) {
                     ForEach(output.families) { family in
-                        FontFamilyRow(
-                            family: family,
-                            isExpanded: expandedFamilyID == family.id,
-                            isUpdatingActivation: catalog.isUpdatingActivation,
-                            previewText: settings.effectivePreviewText(for: family, entered: viewState.previewText),
-                            previewSize: settings.previewSize,
-                            previewTextColor: settings.previewTextColor,
-                            isSelected: viewState.selection.contains(family.id),
-                            selectionTint: selectionTint,
-                            isFavorite: catalog.isFavorite(family),
-                            variations: settings.variationValues(for: family.faces),
-                            toggleExpanded: { toggleExpanded(family) },
-                            toggleFavorite: {
-                                let targets = viewState.selection.contains(family.id)
-                                    ? output.families.filter { viewState.selection.contains($0.id) }
-                                    : [family]
-                                catalog.setFavorite(!targets.allSatisfy { catalog.isFavorite($0) }, families: targets)
-                            },
-                            toggleEnabled: {
-                                setEnabled(!family.isEnabled || family.isPartiallyEnabled, families: [family])
-                            },
-                            toggleFaceEnabled: { face in
-                                setEnabled(!face.isInstalled, faces: [face], in: family)
-                            },
-                            loadVariableInfo: { await catalog.variableInfo(for: $0) },
-                            setVariation: { value, tag, face in
-                                settings.setVariation(value, tag: tag, for: face.postScriptName)
-                            },
-                            resetVariations: { settings.resetVariations(for: $0.postScriptName) }
-                        )
-                            .equatable()
-                            .tag(family.id)
+                        familyRowView(family, among: output.families)
+                        styleRowViews(of: family)
                     }
                 }
                 .contextMenu(forSelectionType: FontFamily.ID.self) { ids in
@@ -948,11 +1011,6 @@ private struct FontLibraryView: View {
                     if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.isFieldEditor { return }
                     listFocused = true
                 })
-                .onChange(of: viewState.selection) { _, selection in
-                    // Styles stay expanded only for the selected font.
-                    guard let expanded = expandedFamilyID, selection != [expanded] else { return }
-                    expandedFamilyID = nil
-                }
             }
         }
         // The preview-text editor stays pinned below the font list area, in
@@ -1011,11 +1069,14 @@ private struct FontLibraryView: View {
     /// view. This avoids the extra outlined row preview on secondary-click.
     @ViewBuilder
     private func fontContextMenu(for ids: Set<FontFamily.ID>, among families: [FontFamily]) -> some View {
-        let targets = families.filter { ids.contains($0.id) }
+        // A style row acts for its family: favorites, tags, and files belong
+        // to the family, and the row keeps its own activation button.
+        let familyIDs = StyleSelectionID.familyIDs(in: ids)
+        let targets = families.filter { familyIDs.contains($0.id) }
         let fileURLs = Array(Set(targets.flatMap(\.fileURLs))).sorted { $0.path < $1.path }
         if let family = targets.first {
             Button(String(localized: "Quick Look")) {
-                if !ids.isSubset(of: viewState.selection) { viewState.selection = [family.id] }
+                if !ids.isSubset(of: viewState.selection) { viewState.selection = ids }
                 quickLook.show(catalog: catalog, viewState: viewState, settings: settings)
             }
             Divider()
@@ -1232,6 +1293,13 @@ private struct FontLibraryView: View {
         settings.previewBackgroundColor ?? Color(nsColor: .windowBackgroundColor)
     }
 
+    /// The veil of a selected family and its styles, mixed into the canvas
+    /// as a solid color: the family row's veil reaches past the row gap into
+    /// the first style row, and a solid color shows no darker overlap there.
+    private var groupVeilColor: Color? {
+        selectionTint.map { canvasColor.mix(with: $0, by: 0.22, in: .device) }
+    }
+
     /// Use the same selection region with the system and custom palettes.
     /// The default dark appearance gets a pure white veil; light appearance
     /// uses black so the selection remains visible on a white canvas.
@@ -1386,8 +1454,19 @@ private struct FontLibraryView: View {
         )
     }
 
+    /// Collapsing a family hands a selection of its style rows back to the
+    /// family row, so the selection stays on what the user was looking at.
     private func toggleExpanded(_ family: FontFamily) {
-        expandedFamilyID = expandedFamilyID == family.id ? nil : family.id
+        guard expandedFamilyIDs.contains(family.id) else {
+            expandedFamilyIDs.insert(family.id)
+            return
+        }
+        let styleIDs = Set(family.faces.map { StyleSelectionID.make(familyID: family.id, face: $0) })
+        if !viewState.selection.isDisjoint(with: styleIDs) {
+            viewState.selection.subtract(styleIDs)
+            viewState.selection.insert(family.id)
+        }
+        expandedFamilyIDs.remove(family.id)
     }
 }
 
@@ -1418,15 +1497,21 @@ private struct FontFamilyRow: View, Equatable {
     let isSelected: Bool
     /// The selected row's veil, shared by default and custom canvas colors.
     let selectionTint: Color?
+    /// Whether style rows follow this row; its veil then continues into them
+    /// so a selected family reads as one block with its styles.
+    let leadsStyleRows: Bool
+    let groupVeilColor: Color?
     let isFavorite: Bool
     let variations: [FontFace.ID: [UInt32: Double]]
     let toggleExpanded: () -> Void
     let toggleFavorite: () -> Void
     let toggleEnabled: () -> Void
-    let toggleFaceEnabled: (FontFace) -> Void
     let loadVariableInfo: (FontFace) async -> VariableFontInfo?
     let setVariation: (Double, UInt32, FontFace) -> Void
     let resetVariations: (FontFace) -> Void
+    /// Reports whether the expanded family is drawn as a style list, whose
+    /// styles the list then shows as rows of their own below this one.
+    let showsStyleList: (Bool) -> Void
     /// Whether the expanded row shows axis controls instead of the style list.
     @State private var expandedContent: ExpandedContent = .unknown
 
@@ -1446,6 +1531,8 @@ private struct FontFamilyRow: View, Equatable {
             && lhs.previewTextColor == rhs.previewTextColor
             && lhs.isSelected == rhs.isSelected
             && lhs.selectionTint == rhs.selectionTint
+            && lhs.leadsStyleRows == rhs.leadsStyleRows
+            && lhs.groupVeilColor == rhs.groupVeilColor
             && lhs.isFavorite == rhs.isFavorite
             && lhs.variations == rhs.variations
     }
@@ -1484,7 +1571,8 @@ private struct FontFamilyRow: View, Equatable {
                 case .unknown:
                     collapsedSpecimen
                 case .styles:
-                    styleList
+                    // The styles follow as their own selectable list rows.
+                    EmptyView()
                 case .axes(let axes):
                     VariableAxesPanel(
                         axes: axes,
@@ -1502,9 +1590,16 @@ private struct FontFamilyRow: View, Equatable {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.top, 6)
+        .padding(.bottom, leadsStyleRows ? 4 : 6)
         .background {
-            if isSelected, let selectionTint {
+            if isSelected, leadsStyleRows, let groupVeilColor {
+                // The table keeps a small gap below every row; the veil runs
+                // past it to meet the first style row's.
+                StyleGroupVeil(roundsTop: true, roundsBottom: false)
+                    .fill(groupVeilColor)
+                    .padding(.bottom, -StyleGroupVeil.rowGapOverlap)
+            } else if isSelected, let selectionTint {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(selectionTint.opacity(0.22))
             }
@@ -1516,6 +1611,8 @@ private struct FontFamilyRow: View, Equatable {
         ))
         .contentShape(.rect)
         .help(isExpanded ? String(localized: "Double-click to hide styles") : String(localized: "Double-click to show styles"))
+        // Double-clicking has no VoiceOver equivalent; the action names it.
+        .accessibilityAction(named: isExpanded ? String(localized: "Hide Styles") : String(localized: "Show Styles"), toggleExpanded)
         .task(id: isExpanded ? family : nil) { await loadExpandedContent() }
     }
 
@@ -1532,65 +1629,31 @@ private struct FontFamilyRow: View, Equatable {
         .togglesOnDoubleClick(toggleExpanded)
     }
 
-    private var styleList: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            ForEach(family.faces) { face in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        if face.isManaged {
-                            Button {
-                                toggleFaceEnabled(face)
-                            } label: {
-                                Image(systemName: face.isInstalled ? "circle.fill" : "circle")
-                                    .font(.callout)
-                                    .foregroundStyle(face.isInstalled ? activationTint : Color.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(isUpdatingActivation)
-                            .help(face.isInstalled ? String(localized: "Deactivate") : String(localized: "Activate"))
-                            .frame(width: 16)
-                        } else {
-                            ActivationLock(hint: faceLockHint)
-                        }
-                        Text(face.styleName)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .togglesOnDoubleClick(toggleExpanded)
-                    }
-                    FontPreviewText(
-                        text: previewText,
-                        postScriptName: face.postScriptName,
-                        fileURL: face.fileURL,
-                        size: previewSize,
-                        variations: variations[face.id],
-                        textColor: previewTextColor
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .togglesOnDoubleClick(toggleExpanded)
-                }
-            }
-        }
-    }
-
     /// A family is adjusted on its axes when every style is an instance of a
     /// variable font; a family mixing static files keeps the style list.
     private func loadExpandedContent() async {
         guard isExpanded, let previewFace = family.previewFace else { return }
         guard let info = await loadVariableInfo(previewFace) else {
-            expandedContent = .styles
+            showStyles()
             return
         }
         var instances: [VariableInstance] = []
         for face in family.faces {
             guard let faceInfo = await loadVariableInfo(face) else {
-                expandedContent = .styles
+                showStyles()
                 return
             }
             instances.append(VariableInstance(face: face, values: faceInfo.currentValues))
         }
         guard !Task.isCancelled else { return }
         expandedContent = .axes(VariableFamilyAxes(face: previewFace, info: info, instances: instances))
+        showsStyleList(false)
+    }
+
+    private func showStyles() {
+        guard !Task.isCancelled else { return }
+        expandedContent = .styles
+        showsStyleList(true)
     }
 
     @ViewBuilder
@@ -1627,9 +1690,138 @@ private struct FontFamilyRow: View, Equatable {
         return family.isEnabled ? String(localized: "Deactivate") : String(localized: "Activate")
     }
 
+}
+
+/// A selection veil that can leave its top or bottom square, so a family row
+/// and its style rows join into one block.
+private struct StyleGroupVeil: Shape {
+    /// How far the family row's veil reaches below the row to cover the
+    /// table's gap before the first style row.
+    static let rowGapOverlap: CGFloat = 6
+
+    let roundsTop: Bool
+    let roundsBottom: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let top: CGFloat = roundsTop ? 6 : 0
+        let bottom: CGFloat = roundsBottom ? 6 : 0
+        return UnevenRoundedRectangle(
+            topLeadingRadius: top,
+            bottomLeadingRadius: bottom,
+            bottomTrailingRadius: bottom,
+            topTrailingRadius: top,
+            style: .continuous
+        )
+        .path(in: rect)
+    }
+}
+
+/// One style of an expanded family as a list row of its own, so styles can be
+/// selected (with ⌘ and ⇧ as usual) and compared like families. It keeps the
+/// family row's inset and selection veil, with its activation button or lock
+/// and style name above the specimen.
+private struct FontStyleRow: View, Equatable {
+    let family: FontFamily
+    let face: FontFace
+    let isUpdatingActivation: Bool
+    let previewText: String
+    let previewSize: Double
+    let previewTextColor: Color?
+    let isSelected: Bool
+    /// The family row is selected: the row continues its veil.
+    let isFamilySelected: Bool
+    /// The family's last style, which closes the group's veil.
+    let isLast: Bool
+    let selectionTint: Color?
+    let groupVeilColor: Color?
+    let variations: [UInt32: Double]?
+    let toggleExpanded: () -> Void
+    let toggleEnabled: () -> Void
+
+    /// Style rows sit under the family name: the activation column's width
+    /// plus its spacing.
+    static let indent: CGFloat = 24
+
+    static func == (lhs: FontStyleRow, rhs: FontStyleRow) -> Bool {
+        lhs.family == rhs.family
+            && lhs.face == rhs.face
+            && lhs.isUpdatingActivation == rhs.isUpdatingActivation
+            && lhs.previewText == rhs.previewText
+            && lhs.previewSize == rhs.previewSize
+            && lhs.previewTextColor == rhs.previewTextColor
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isFamilySelected == rhs.isFamilySelected
+            && lhs.isLast == rhs.isLast
+            && lhs.selectionTint == rhs.selectionTint
+            && lhs.groupVeilColor == rhs.groupVeilColor
+            && lhs.variations == rhs.variations
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                if face.isManaged {
+                    Button(action: toggleEnabled) {
+                        Image(systemName: face.isInstalled ? "circle.fill" : "circle")
+                            .font(.callout)
+                            .foregroundStyle(face.isInstalled ? activationTint : Color.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isUpdatingActivation)
+                    .help(face.isInstalled ? String(localized: "Deactivate") : String(localized: "Activate"))
+                    .frame(width: 16)
+                } else {
+                    ActivationLock(hint: lockHint)
+                }
+                Text(face.styleName)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .togglesOnDoubleClick(toggleExpanded)
+            }
+            FontPreviewText(
+                text: previewText,
+                postScriptName: face.postScriptName,
+                fileURL: face.fileURL,
+                size: previewSize,
+                variations: variations,
+                textColor: previewTextColor
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .togglesOnDoubleClick(toggleExpanded)
+        }
+        .padding(.leading, 12 + Self.indent)
+        .padding(.trailing, 12)
+        .padding(.top, 6)
+        .padding(.bottom, isLast ? 10 : 6)
+        .background {
+            if let selectionTint {
+                ZStack {
+                    if isFamilySelected, let groupVeilColor {
+                        StyleGroupVeil(roundsTop: false, roundsBottom: isLast)
+                            .fill(groupVeilColor)
+                    }
+                    // A selected style gets its own veil, inset under the
+                    // family name so it reads as a part of the family.
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(selectionTint.opacity(0.22))
+                            .padding(.leading, Self.indent)
+                    }
+                }
+            }
+        }
+        .background(TableRowEmphasisConfigurator(
+            isEmphasized: selectionTint == nil,
+            hidesSelectionHighlight: selectionTint != nil
+        ))
+        .contentShape(.rect)
+        .help(String(localized: "Double-click to hide styles"))
+    }
+
     /// A face outside the added folder is installed on this Mac, even when the
     /// family also has folder faces, so it stays locked.
-    private var faceLockHint: String {
+    private var lockHint: String {
         family.source == .local && family.isManaged
             ? FontSource.system.managementHint
             : family.source.managementHint
@@ -1965,7 +2157,7 @@ private struct FontInspector: View {
     var body: some View {
         if let pair = catalog.mixedPair(for: viewState.selection) {
             mixedPairInspector(pair)
-        } else if let family = catalog.family(for: viewState.selection) {
+        } else if let family = catalog.family(for: viewState.inspectorSelection) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     HStack(alignment: .top, spacing: 8) {
@@ -2368,79 +2560,400 @@ private struct DuplicateFilesSection: View {
 }
 
 private struct ComparisonView: View {
-    @ObservedObject var viewState: LibraryViewState
     @EnvironmentObject private var settings: AppSettings
-    @State private var families: [FontFamily]
+    @State private var items: [ComparisonItem]
+    /// The comparison's own sample text and size: they start from the
+    /// library's but never write back, so trying them here leaves the list as is.
+    @State private var previewText: String
+    @State private var previewSize: Double
+    @State private var addingFont = false
     @Environment(\.dismiss) private var dismiss
 
-    init(viewState: LibraryViewState, families: [FontFamily]) {
-        self.viewState = viewState
-        _families = State(initialValue: families)
+    init(previewText: String, previewSize: Double, entries: [(family: FontFamily, face: FontFace?)]) {
+        _previewText = State(initialValue: previewText)
+        _previewSize = State(initialValue: previewSize)
+        _items = State(initialValue: entries.map { ComparisonItem(family: $0.family, face: $0.face) })
+    }
+
+    /// The sheet is the specimen page itself: the chosen background fills it
+    /// and the glass header floats above the scrolling specimens.
+    private var pageColor: Color {
+        settings.previewBackgroundColor ?? Color(nsColor: .windowBackgroundColor)
+    }
+
+    private var inkColor: Color {
+        settings.previewTextColor ?? .primary
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(spacing: 12) {
-                HStack {
-                    Text(String(localized: "Compare"))
-                        .font(.title3.weight(.semibold))
-                    Spacer()
-                    Button(String(localized: "Done")) { dismiss() }
-                        .keyboardShortcut(.defaultAction)
-                }
-                HStack(spacing: 10) {
-                    TextField(String(localized: "Sample text"), text: $viewState.previewText)
-                        .textFieldStyle(.roundedBorder)
-                    Slider(value: $settings.previewSize, in: AppSettings.previewSizeRange, step: 1)
-                        .frame(width: 120)
-                    Text("\(Int(settings.previewSize)) pt")
-                        .font(.callout)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .frame(width: 46, alignment: .trailing)
-                }
-            }
-            .padding(16)
-            Divider()
-            if families.isEmpty {
+        Group {
+            if items.isEmpty {
                 ContentUnavailableView(String(localized: "Nothing to compare"), systemImage: "rectangle.split.2x1")
+                    .foregroundStyle(inkColor)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List {
-                    ForEach(families) { family in
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Text(family.name)
-                                    .font(.headline)
-                                Text(family.previewFace?.styleName ?? "")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button {
-                                    families.removeAll { $0.id == family.id }
-                                } label: {
-                                    Image(systemName: "minus.circle")
-                                }
-                                .buttonStyle(.borderless)
-                                .help(String(localized: "Remove from comparison"))
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 {
+                                Rectangle()
+                                    .fill(inkColor.opacity(0.12))
+                                    .frame(height: 1)
                             }
-                            FontPreviewText(
-                                text: settings.effectivePreviewText(for: family, entered: viewState.previewText),
-                                postScriptName: family.previewFace?.postScriptName,
-                                fileURL: family.previewFace?.fileURL,
-                                size: settings.previewSize,
-                                lines: 2,
-                                variations: settings.variationValues(for: family.previewFace),
-                                backgroundColor: settings.previewBackgroundColor,
-                                textColor: settings.previewTextColor
+                            ComparisonRow(
+                                item: item,
+                                previewText: previewText,
+                                previewSize: previewSize,
+                                inkColor: inkColor,
+                                onSelectFace: { face in select(face, for: item) },
+                                onRemove: { remove(item) }
                             )
                         }
-                        .padding(.vertical, 8)
                     }
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 12)
                 }
-                .listStyle(.inset)
+                .scrollEdgeEffectStyle(.soft, for: .top)
             }
         }
-        .frame(minWidth: 720, minHeight: 520)
+        .safeAreaInset(edge: .top, spacing: 0) { header }
+        .background(pageColor)
+        .frame(minWidth: 780, idealWidth: 880, minHeight: 480, idealHeight: 640)
+    }
+
+    /// One floating row of glass controls in three groups: the title, the
+    /// specimen settings (sample text and size), and the actions (+ and Done).
+    private var header: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(String(localized: "Compare"))
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(verbatim: "\(items.count)")
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 36)
+                .glassEffect(.regular, in: .capsule)
+
+                TextField(String(localized: "Sample text"), text: $previewText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+
+                PreviewSizeControl(size: $previewSize)
+
+                // The actions sit apart from the specimen settings.
+                Spacer().frame(width: 6)
+
+                Button {
+                    addingFont.toggle()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 36, height: 36)
+                        .contentShape(.circle)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .circle)
+                .help(String(localized: "Add Font to Comparison"))
+                .accessibilityLabel(String(localized: "Add Font to Comparison"))
+                .popover(isPresented: $addingFont, arrowEdge: .bottom) {
+                    ComparisonFontPicker(excluded: Set(items.map(\.family.id))) { family in
+                        add(family)
+                    }
+                }
+
+                Button(String(localized: "Done")) { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.extraLarge)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 8)
+    }
+
+    private func remove(_ item: ComparisonItem) {
+        withAnimation(.easeOut(duration: 0.2)) {
+            items.removeAll { $0.id == item.id }
+        }
+    }
+
+    private func add(_ family: FontFamily) {
+        guard !items.contains(where: { $0.family.id == family.id }) else { return }
+        withAnimation(.easeOut(duration: 0.2)) {
+            items.append(ComparisonItem(family: family))
+        }
+    }
+
+    /// The weight is the sheet's own choice; the library keeps its preview style.
+    private func select(_ face: FontFace, for item: ComparisonItem) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[index].faceID = face.id
+    }
+}
+
+/// One row of the comparison: a family and the face it is drawn in. The face
+/// starts as the selected style row, or the family's preview style when the
+/// family row itself was selected, and can be changed per row. A family can
+/// appear on several rows, one per selected style.
+private struct ComparisonItem: Identifiable {
+    let id = UUID()
+    let family: FontFamily
+    var faceID: FontFace.ID?
+
+    init(family: FontFamily, face: FontFace? = nil) {
+        self.family = family
+        faceID = (face ?? family.previewFace)?.id
+    }
+
+    var face: FontFace? {
+        family.faces.first { $0.id == faceID } ?? family.previewFace
+    }
+
+    /// Light to heavy, as in the library's expanded style rows.
+    var facesByWeight: [FontFace] {
+        family.faces.sorted {
+            $0.weight != $1.weight
+                ? $0.weight < $1.weight
+                : $0.styleName.localizedStandardCompare($1.styleName) == .orderedAscending
+        }
+    }
+}
+
+/// The comparison's “+” popover: a search field over the library's families,
+/// each drawn in its own preview face. Clicking a family, or Return for the
+/// highlighted one, adds it; the popover stays open so several can be added,
+/// and families already compared leave the list.
+private struct ComparisonFontPicker: View {
+    let excluded: Set<FontFamily.ID>
+    let onAdd: (FontFamily) -> Void
+    @EnvironmentObject private var catalog: FontCatalog
+    @State private var query = ""
+    @State private var highlighted: FontFamily.ID?
+    @FocusState private var searchFocused: Bool
+
+    private var matches: [FontFamily] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return catalog.families
+            .filter { !excluded.contains($0.id) && $0.previewFace != nil }
+            .filter { text.isEmpty || $0.name.localizedCaseInsensitiveContains(text) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    var body: some View {
+        let matches = matches
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField(String(localized: "Search fonts"), text: $query)
+                    .textFieldStyle(.plain)
+                    .focused($searchFocused)
+                    .onKeyPress(.downArrow, phases: [.down, .repeat]) { _ in
+                        move(by: 1, in: matches)
+                        return .handled
+                    }
+                    .onKeyPress(.upArrow, phases: [.down, .repeat]) { _ in
+                        move(by: -1, in: matches)
+                        return .handled
+                    }
+                    .onSubmit {
+                        if let family = matches.first(where: { $0.id == highlighted }) ?? matches.first {
+                            onAdd(family)
+                        }
+                    }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+
+            Divider()
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(matches) { family in
+                            row(family, isHighlighted: family.id == highlighted)
+                                .id(family.id)
+                                .onHover { if $0 { highlighted = family.id } }
+                                .onTapGesture { onAdd(family) }
+                        }
+                    }
+                    .padding(5)
+                }
+                .overlay {
+                    if matches.isEmpty {
+                        Text(String(localized: "No matches"))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .onChange(of: highlighted) { _, id in
+                    if let id { proxy.scrollTo(id) }
+                }
+            }
+            .frame(height: 320)
+        }
+        .frame(width: 320)
+        .defaultFocus($searchFocused, true)
+        .onChange(of: query) { highlighted = nil }
+    }
+
+    private func row(_ family: FontFamily, isHighlighted: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(family.name)
+                .font(FontResolver.shared.previewFont(
+                    postScriptName: family.previewFace?.postScriptName,
+                    fileURL: family.previewFace?.fileURL,
+                    size: 15,
+                    variations: nil
+                ))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .foregroundStyle(isHighlighted ? Color.white : Color.primary)
+        .background {
+            if isHighlighted {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.accentColor)
+            }
+        }
+        .contentShape(.rect)
+    }
+
+    private func move(by step: Int, in matches: [FontFamily]) {
+        guard !matches.isEmpty else { return }
+        let current = matches.firstIndex { $0.id == highlighted } ?? (step > 0 ? -1 : matches.count)
+        highlighted = matches[min(max(current + step, 0), matches.count - 1)].id
+    }
+}
+
+/// One family in the comparison: its name and style above a specimen drawn
+/// straight on the sheet's page color.
+private struct ComparisonRow: View {
+    let item: ComparisonItem
+    let previewText: String
+    let previewSize: Double
+    let inkColor: Color
+    let onSelectFace: (FontFace) -> Void
+    let onRemove: () -> Void
+    @EnvironmentObject private var settings: AppSettings
+    @State private var hovering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            // Centered, not baseline-aligned: a Menu reports no text baseline,
+            // so baseline alignment drops the weight menu to its bottom edge.
+            // The name and style share one size, so centers keep baselines level.
+            HStack(alignment: .center, spacing: 2) {
+                Text(item.family.name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(inkColor.opacity(0.75))
+                    .lineLimit(1)
+                weightMenu
+                Spacer(minLength: 8)
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(inkColor.opacity(0.7))
+                .glassEffect(.regular.interactive(), in: .circle)
+                .opacity(hovering ? 1 : 0)
+                .help(String(localized: "Remove from comparison"))
+                .accessibilityLabel(String(localized: "Remove from comparison"))
+            }
+            FontPreviewText(
+                text: settings.effectivePreviewText(for: item.family, entered: previewText),
+                postScriptName: item.face?.postScriptName,
+                fileURL: item.face?.fileURL,
+                size: previewSize,
+                lines: 2,
+                variations: settings.variationValues(for: item.face),
+                textColor: inkColor,
+                fixedHeight: false,
+                fillsWidth: true
+            )
+        }
+        .padding(.vertical, 18)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .transition(.opacity)
+    }
+
+    /// The style name doubles as the weight menu. It reads like the plain
+    /// style label of a single-style family (same tint and position), with a
+    /// small chevron and a faint capsule that appears on hover, so the row
+    /// header stays quiet next to the specimen.
+    @ViewBuilder
+    private var weightMenu: some View {
+        let style = item.face?.styleName ?? ""
+        if item.family.faces.count > 1 {
+            Menu {
+                ForEach(item.facesByWeight) { face in
+                    Toggle(isOn: Binding(
+                        get: { face.id == item.face?.id },
+                        set: { if $0 { onSelectFace(face) } }
+                    )) {
+                        Text(face.styleName)
+                    }
+                }
+            } label: {
+                ComparisonStyleLabel(style: style, inkColor: inkColor, showsChevron: true)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(String(localized: "Style"))
+            .accessibilityLabel(String(localized: "Style"))
+        } else if !style.isEmpty {
+            ComparisonStyleLabel(style: style, inkColor: inkColor, showsChevron: false)
+        }
+    }
+}
+
+/// A row's style name, shared by the weight menu and single-style families so
+/// both sit at the same inset and tint.
+private struct ComparisonStyleLabel: View {
+    let style: String
+    let inkColor: Color
+    let showsChevron: Bool
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Text(style)
+                .font(.system(size: 12))
+                .lineLimit(1)
+            if showsChevron {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7, weight: .bold))
+                    .opacity(hovering ? 1 : 0.7)
+            }
+        }
+        .foregroundStyle(inkColor.opacity(showsChevron && hovering ? 0.85 : 0.5))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background {
+            if showsChevron {
+                Capsule()
+                    .fill(inkColor.opacity(hovering ? 0.1 : 0))
+            }
+        }
+        .contentShape(.capsule)
+        .onHover { if showsChevron { hovering = $0 } }
+        .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
 

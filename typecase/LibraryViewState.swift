@@ -300,8 +300,32 @@ final class LibraryViewState: ObservableObject {
         }
     }
 
+    /// The families the selection touches, whether by a family row or by one
+    /// of its style rows, in library order.
     func selectedFamilies(catalog: FontCatalog) -> [FontFamily] {
-        catalog.families.filter { selection.contains($0.id) }
+        let ids = StyleSelectionID.familyIDs(in: selection)
+        return catalog.families.filter { ids.contains($0.id) }
+    }
+
+    /// What the comparison draws: a selected family in its preview style and
+    /// each selected style row in its own face, in library order.
+    func selectedComparisonFaces(catalog: FontCatalog) -> [(family: FontFamily, face: FontFace?)] {
+        catalog.families.flatMap { family -> [(family: FontFamily, face: FontFace?)] in
+            var entries: [(family: FontFamily, face: FontFace?)] = []
+            if selection.contains(family.id) { entries.append((family, nil)) }
+            for face in family.faces where selection.contains(StyleSelectionID.make(familyID: family.id, face: face)) {
+                entries.append((family, face))
+            }
+            return entries
+        }
+    }
+
+    /// The selection the inspector describes: a lone style row stands for its
+    /// family, so selecting one style still shows the family's details.
+    var inspectorSelection: Set<String> {
+        guard selection.count == 1, let id = selection.first,
+              let style = StyleSelectionID.parse(id) else { return selection }
+        return [style.familyID]
     }
 
     /// Saves a pair from two families — one Japanese and one Latin — and moves
@@ -337,5 +361,30 @@ final class LibraryViewState: ObservableObject {
         case .tag:
             return tagIDs?.contains(family.id) ?? false
         }
+    }
+}
+
+/// The list selection value of an expanded style row. Family ids are folded
+/// family names and pair ids start with `pair:`, so the `face:` prefix keeps
+/// the three kinds of rows apart; a unit separator divides the family id from
+/// the face's PostScript name.
+nonisolated enum StyleSelectionID {
+    private static let prefix = "face:"
+    private static let separator: Character = "\u{1F}"
+
+    static func make(familyID: FontFamily.ID, face: FontFace) -> String {
+        "\(prefix)\(familyID)\(separator)\(face.postScriptName)"
+    }
+
+    static func parse(_ value: String) -> (familyID: FontFamily.ID, postScriptName: String)? {
+        guard value.hasPrefix(prefix) else { return nil }
+        let body = value.dropFirst(prefix.count)
+        guard let split = body.firstIndex(of: separator) else { return nil }
+        return (String(body[..<split]), String(body[body.index(after: split)...]))
+    }
+
+    /// The family ids a selection names directly or through its style rows.
+    static func familyIDs(in selection: Set<String>) -> Set<FontFamily.ID> {
+        Set(selection.map { parse($0)?.familyID ?? $0 })
     }
 }

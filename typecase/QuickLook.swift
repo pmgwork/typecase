@@ -183,14 +183,22 @@ private struct QuickLookView: View {
     let controller: QuickLookController
     @EnvironmentObject private var settings: AppSettings
     @State private var fillsScreen = false
+    /// The style chosen in the bar for a selected family row. It belongs to
+    /// the panel, not the library, and resets when the selection moves.
+    @State private var chosenFaceID: FontFace.ID?
 
-    private var family: FontFamily? {
-        viewState.selectedFamilies(catalog: catalog).first
+    /// The first selected row in list order: a family shows its preview
+    /// style, and a style row shows its own face.
+    private var selected: (family: FontFamily, face: FontFace?)? {
+        viewState.selectedComparisonFaces(catalog: catalog).first
     }
 
     var body: some View {
-        let family = family
-        let face = family?.previewFace
+        let selected = selected
+        let family = selected?.family
+        let face = selected?.face
+            ?? family?.faces.first { $0.id == chosenFaceID }
+            ?? family?.previewFace
         Group {
             if let family, let face {
                 ScrollView {
@@ -210,15 +218,16 @@ private struct QuickLookView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(settings.previewBackgroundColor ?? Color(nsColor: .windowBackgroundColor))
         .overlay(alignment: .top) {
-            bar(family: family, face: face)
+            bar(family: family, face: face, choosesStyle: selected?.face == nil)
         }
+        .onChange(of: viewState.selection) { chosenFaceID = nil }
     }
 
     private var textColor: Color {
         settings.previewTextColor ?? Color(nsColor: .labelColor)
     }
 
-    private func bar(family: FontFamily?, face: FontFace?) -> some View {
+    private func bar(family: FontFamily?, face: FontFace?, choosesStyle: Bool) -> some View {
         HStack(spacing: 10) {
             barButton(String(localized: "Close"), systemImage: "xmark") {
                 controller.close()
@@ -234,11 +243,20 @@ private struct QuickLookView: View {
             }
 
             if let family, let face {
-                Text(verbatim: "\(family.name) \(face.styleName)")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(textColor.opacity(0.6))
-                    .lineLimit(1)
-                    .padding(.leading, 6)
+                HStack(spacing: 2) {
+                    Text(family.name)
+                        .lineLimit(1)
+                    if choosesStyle && family.faces.count > 1 {
+                        styleMenu(family: family, face: face)
+                    } else {
+                        Text(face.styleName)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                    }
+                }
+                .font(.callout.weight(.medium))
+                .foregroundStyle(textColor.opacity(0.6))
+                .padding(.leading, 6)
             }
 
             Spacer(minLength: 8)
@@ -251,6 +269,34 @@ private struct QuickLookView: View {
         }
         .padding(.horizontal, 14)
         .padding(.top, 12)
+    }
+
+    /// A family row's style, as a menu of the family's styles light to heavy.
+    /// A selected style row names its face plainly instead.
+    private func styleMenu(family: FontFamily, face: FontFace) -> some View {
+        let faces = family.faces.sorted {
+            $0.weight != $1.weight
+                ? $0.weight < $1.weight
+                : $0.styleName.localizedStandardCompare($1.styleName) == .orderedAscending
+        }
+        return Menu {
+            ForEach(faces) { option in
+                Toggle(isOn: Binding(
+                    get: { option.id == face.id },
+                    set: { if $0 { chosenFaceID = option.id } }
+                )) {
+                    Text(option.styleName)
+                }
+            }
+        } label: {
+            QuickLookStyleLabel(style: face.styleName, textColor: textColor)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(String(localized: "Style"))
+        .accessibilityLabel(String(localized: "Style"))
     }
 
     private func barButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
@@ -318,5 +364,29 @@ private struct SpecimenPage: View {
             size: size,
             variations: variations
         )
+    }
+}
+
+/// The bar's style name with a chevron; a faint capsule shows on hover.
+private struct QuickLookStyleLabel: View {
+    let style: String
+    let textColor: Color
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Text(style)
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8, weight: .bold))
+                .opacity(hovering ? 1 : 0.7)
+        }
+        .foregroundStyle(textColor.opacity(hovering ? 0.85 : 0.6))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(textColor.opacity(hovering ? 0.1 : 0)))
+        .contentShape(.capsule)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
