@@ -93,24 +93,38 @@ struct GlyphBrowser: View {
         // toolbar's scroll edge effect keeps the title legible over them.
         .toolbar {
             ToolbarItem {
-                Picker(String(localized: "Unicode Group"), selection: $block) {
-                    ForEach(GlyphBlock.allCases) { block in
-                        Text(block.title).tag(block)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                GlyphBlockTabs(selection: $block, counts: blockCounts)
+                    .fixedSize()
             }
             if family.faces.count > 1 {
                 ToolbarItem(placement: .primaryAction) {
-                    Picker(String(localized: "Style"), selection: $faceID) {
-                        ForEach(family.faces) { face in
-                            Text(face.styleName).tag(Optional(face.id))
+                    Menu {
+                        Picker(String(localized: "Style"), selection: $faceID) {
+                            ForEach(family.faces) { face in
+                                Text(face.styleName).tag(Optional(face.id))
+                            }
                         }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(face?.styleName ?? String(localized: "Style"))
+                                .font(.body)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .fixedSize()
+                        .padding(.horizontal, 14)
+                        .frame(minWidth: 64, minHeight: 32)
+                        .contentShape(.capsule)
+                        .glassEffect(.regular.interactive(), in: .capsule)
                     }
-                    .labelsHidden()
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel(String(localized: "Style"))
                     .help(String(localized: "Style"))
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
         }
         .searchable(text: $query, placement: .toolbar, prompt: String(localized: "Character, U+, or name"))
@@ -121,6 +135,8 @@ struct GlyphBrowser: View {
             let loaded = await catalog.glyphInventory(for: face)
             guard !Task.isCancelled else { return }
             inventory = loaded
+            // A style without this group's characters has no tab for it.
+            if loaded.codePoints(in: block).isEmpty { block = .all }
         }
         .task(id: FilterKey(face: face?.id, block: block, query: query, isLoaded: inventory != nil)) {
             guard let inventory else {
@@ -139,6 +155,13 @@ struct GlyphBrowser: View {
                 self.selection = nil
             }
         }
+    }
+
+    /// Characters per group, or `nil` while the inventory loads. Groups the
+    /// face has nothing in are left out of the tabs.
+    private var blockCounts: [GlyphBlock: Int]? {
+        guard let inventory else { return nil }
+        return Dictionary(uniqueKeysWithValues: GlyphBlock.allCases.map { ($0, inventory.codePoints(in: $0).count) })
     }
 
     /// "Regular · 1,234 characters", or "12 of 1,234" while a search narrows it.
@@ -401,6 +424,8 @@ private struct GlyphCell: View, Equatable {
         .background(background)
         .overlay(alignment: .trailing) { GlyphRule(axis: .vertical) }
         .overlay(alignment: .bottom) { GlyphRule(axis: .horizontal) }
+        // Cells passing under the toolbar blur toward the window's top edge.
+        .progressiveTopBlur(height: ProgressiveBlur.toolbarHeight)
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
     }
@@ -518,5 +543,60 @@ private struct GlyphSpecimen: View {
             }
         }
         .accessibilityLabel(Text(character))
+    }
+}
+
+/// Native toolbar segments retain the system's glass selection and tracking.
+/// Fit each segment to its label, leaving empty character groups out.
+private struct GlyphBlockTabs: NSViewRepresentable {
+    @Binding var selection: GlyphBlock
+    let counts: [GlyphBlock: Int]?
+
+    private var blocks: [GlyphBlock] {
+        guard let counts else { return GlyphBlock.allCases }
+        return GlyphBlock.allCases.filter { $0 == .all || (counts[$0] ?? 0) > 0 }
+    }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl()
+        control.segmentStyle = .automatic
+        control.segmentDistribution = .fit
+        control.trackingMode = .selectOne
+        control.target = context.coordinator
+        control.action = #selector(Coordinator.select(_:))
+        control.setContentHuggingPriority(.required, for: .horizontal)
+        control.setContentCompressionResistancePriority(.required, for: .horizontal)
+        control.setAccessibilityLabel(String(localized: "Unicode Group"))
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.parent = self
+        let blocks = blocks
+        control.segmentCount = blocks.count
+        for (index, block) in blocks.enumerated() {
+            control.setLabel(block.title, forSegment: index)
+            control.setWidth(0, forSegment: index)
+        }
+        control.selectedSegment = blocks.firstIndex(of: selection) ?? 0
+        control.invalidateIntrinsicContentSize()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
+        nsView.intrinsicContentSize
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    final class Coordinator: NSObject {
+        var parent: GlyphBlockTabs
+
+        init(parent: GlyphBlockTabs) { self.parent = parent }
+
+        @objc func select(_ sender: NSSegmentedControl) {
+            let blocks = parent.blocks
+            guard blocks.indices.contains(sender.selectedSegment) else { return }
+            parent.selection = blocks[sender.selectedSegment]
+        }
     }
 }

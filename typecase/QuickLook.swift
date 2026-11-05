@@ -11,6 +11,11 @@ final class QuickLookController {
     private static let size = NSSize(width: 820, height: 640)
 
     private var panel: QuickLookPanel?
+    /// Hides the bar's buttons while the card travels, then pops them in.
+    private let chrome = QuickLookChrome()
+    /// The library window whose selected row the panel grows from and
+    /// returns to.
+    private weak var library: NSWindow?
     /// The panel's frame before it filled the screen.
     private var restoredFrame: NSRect?
 
@@ -30,6 +35,7 @@ final class QuickLookController {
             return
         }
         let library = NSApp.keyWindow
+        self.library = library
         let panel = QuickLookPanel(
             contentRect: NSRect(origin: .zero, size: Self.size),
             styleMask: [.borderless, .resizable, .nonactivatingPanel],
@@ -39,7 +45,8 @@ final class QuickLookController {
         // A borderless panel draws no frame, so the content clips itself to
         // the rounded shape and the shadow follows it.
         let hosting = NSHostingView(rootView: QuickLookView(catalog: catalog, viewState: viewState, controller: self)
-            .environment(settings))
+            .environment(settings)
+            .environment(chrome))
         hosting.wantsLayer = true
         hosting.layer?.cornerRadius = Self.cornerRadius
         hosting.layer?.cornerCurve = .continuous
@@ -57,14 +64,18 @@ final class QuickLookController {
         // Laid out on screen but transparent, so the zoom has a picture of
         // the page to grow from.
         panel.alphaValue = 0
+        chrome.controlsShown = false
         panel.orderFront(nil)
         let target = panel.frame
         guard let image = snapshot(of: panel) else {
             panel.alphaValue = 1
+            chrome.controlsShown = true
             return
         }
-        zoom(image, from: Self.scaled(target, by: 0.92), to: target, appearing: true) {
+        let source = Self.cardSource(in: library, for: target)
+        peek(image, frame: target, source: source, appearing: true) { [chrome] in
             panel.alphaValue = 1
+            chrome.controlsShown = true
         }
     }
 
@@ -75,7 +86,10 @@ final class QuickLookController {
         let image = snapshot(of: panel)
         panel.orderOut(nil)
         if let image {
-            zoom(image, from: frame, to: Self.scaled(frame, by: 0.95), appearing: false) {}
+            // The selection may have moved while the panel was open; it
+            // returns to the row selected now.
+            let source = Self.cardSource(in: library, for: frame)
+            peek(image, frame: frame, source: source, appearing: false) {}
         }
     }
 
@@ -97,36 +111,67 @@ final class QuickLookController {
         return image
     }
 
-    /// Scales and fades a picture of the panel in a shadowed window of its
-    /// own, so the frame, corners, and shadow move together, then hands over
-    /// to the real panel.
-    private func zoom(_ image: NSImage, from start: NSRect, to end: NSRect, appearing: Bool, completion: @escaping () -> Void) {
-        let window = NSPanel(contentRect: start, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    /// Where the card starts and ends: the panel's shape, as tall as the
+    /// selected row and centred on it. A card as wide as the row would only
+    /// stretch vertically; this one grows both ways, as a peek from a link.
+    private static func cardSource(in window: NSWindow?, for frame: NSRect) -> NSRect {
+        guard let row = selectedRowFrame(in: window) else { return scaled(frame, by: 0.3) }
+        let height = min(row.height * PeekTuning.current.sourceScale, frame.height)
+        let width = min(height * frame.width / frame.height, frame.width)
+        return NSRect(x: row.midX - width / 2, y: row.midY - height / 2, width: width, height: height)
+    }
+
+    /// The first selected row of the library's font list, on screen, or
+    /// `nil` when it is scrolled out of view.
+    private static func selectedRowFrame(in window: NSWindow?) -> NSRect? {
+        guard let window, let content = window.contentView else { return nil }
+        var tables: [NSTableView] = []
+        var pending: [NSView] = [content]
+        while let view = pending.popLast() {
+            if let table = view as? NSTableView, table.selectedRow >= 0 { tables.append(table) }
+            pending.append(contentsOf: view.subviews)
+        }
+        // The list has the keyboard while Quick Look is open; the sidebar's
+        // table is narrower if neither does.
+        let table = tables.first { window.firstResponder === $0 }
+            ?? tables.max { $0.visibleRect.width < $1.visibleRect.width }
+        guard let table, let row = table.selectedRowIndexes.first else { return nil }
+        let rect = table.rect(ofRow: row).intersection(table.visibleRect)
+        guard !rect.isEmpty else { return nil }
+        return window.convertToScreen(table.convert(rect, to: nil))
+    }
+
+    /// Pops a picture of the panel out of the selected row, or back into
+    /// it, in a window of its own, then hands over to the real panel.
+    private func peek(_ image: NSImage, frame: NSRect, source: NSRect, appearing: Bool,
+                      completion: @escaping () -> Void) {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // Room around the panel for its drawn shadow and the spring's overshoot.
+        let margin = PeekView.margin
+        let bounds = frame.insetBy(dx: -margin, dy: -margin).union(source).insetBy(dx: -4, dy: -4)
+        let window = NSPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.hasShadow = true
+        window.hasShadow = false
         window.level = .floating
         window.ignoresMouseEvents = true
         window.animationBehavior = .none
-        let imageView = NSImageView(image: image)
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.wantsLayer = true
-        imageView.layer?.cornerRadius = Self.cornerRadius
-        imageView.layer?.cornerCurve = .continuous
-        imageView.layer?.masksToBounds = true
-        window.contentView = imageView
-        window.alphaValue = appearing ? 0 : 1
-        window.orderFront(nil)
-
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = appearing ? 0.2 : 0.15
-            context.timingFunction = CAMediaTimingFunction(name: appearing ? .easeOut : .easeIn)
-            window.animator().setFrame(end, display: true)
-            window.animator().alphaValue = appearing ? 1 : 0
-        } completionHandler: {
-            completion()
-            window.orderOut(nil)
+        // SwiftUI measures from the top-left; AppKit from the bottom-left.
+        func local(_ rect: NSRect) -> CGRect {
+            CGRect(x: rect.minX - bounds.minX, y: bounds.maxY - rect.maxY, width: rect.width, height: rect.height)
         }
+        let view = PeekView(
+            image: image, target: local(frame), source: local(source),
+            appearing: appearing, reduceMotion: reduceMotion
+        ) { [weak window] in
+            completion()
+            // The real panel draws on the next frame; leaving the picture up
+            // until then keeps the handover from flashing.
+            DispatchQueue.main.async { window?.orderOut(nil) }
+        }
+        window.contentView = NSHostingView(rootView: view)
+        window.orderFront(nil)
     }
 
     /// Fills the screen's visible area, or returns to the earlier frame.
@@ -147,6 +192,143 @@ final class QuickLookController {
     }
 
     var fillsScreen: Bool { restoredFrame != nil }
+}
+
+/// The peek's spring.
+nonisolated struct PeekTuning: Sendable {
+    /// Seconds the spring takes to cover most of the way. Slower than iOS's
+    /// app open (0.24): quicker, the bend is over before it can be seen.
+    var response = 0.36
+    /// Below 1, the card overshoots and settles, like Arc's peek; 0.74
+    /// overshoots by about 3%, a light bounce.
+    var damping = 0.74
+    /// 0 grows the card evenly; 1 bends it like a genie toward the row.
+    var genie = 1.0
+    /// The card's height at the row, relative to the row's height. The
+    /// card keeps the panel's proportions at the row.
+    var sourceScale = 1.0
+
+    static let current = PeekTuning()
+}
+
+/// Whether the bar's buttons are showing: hidden in the picture that
+/// travels, then popped in one after another once the panel has landed.
+@MainActor
+@Observable
+final class QuickLookChrome {
+    var controlsShown = true
+}
+
+/// A picture of the panel travelling between the selected row and the
+/// panel's frame (`peekWarp`, Peek.metal), as DiaTweaks' Peek does: the card
+/// starts as the row itself, each row of it rides a critically damped
+/// spring, and the rows nearest the source arrive last.
+private struct PeekView: View {
+    let image: NSImage
+    let target: CGRect
+    let source: CGRect
+    let appearing: Bool
+    let reduceMotion: Bool
+    let completion: () -> Void
+    @State private var start: Date?
+    @State private var finished = false
+    private let tuning = PeekTuning.current
+
+    /// Room past the panel's edges for its shadow.
+    static let margin: CGFloat = 56
+
+    /// Signed bend: how far the row sits from the panel's vertical middle,
+    /// toward the bottom when positive. A row in the middle grows evenly.
+    private var bend: Double {
+        let offset = (source.midY - target.midY) / (target.height / 2)
+        let clamped = min(1, max(-1, offset)) * tuning.genie
+        return clamped >= 0 ? clamped : 0.75 * clamped
+    }
+
+    /// When the slowest row is within 0.1% of rest.
+    private var duration: Double {
+        // The slowest row: `spread` in Peek.metal.
+        let response = tuning.response * (1 + 0.6 * abs(bend))
+        let w = 2 * Double.pi / response
+        // Critically damped: about 1.47 responses. Underdamped: the
+        // envelope's decay, e^(-ζωt) = 0.001.
+        return tuning.damping >= 1 ? response * 1.47 : 6.9 / (tuning.damping * w)
+    }
+
+    var body: some View {
+        TimelineView(.animation(paused: finished)) { context in
+            let t = start.map { context.date.timeIntervalSince($0) } ?? 0
+            let time = reduceMotion ? duration : min(t, duration)
+            picture
+                .distortionEffect(
+                    ShaderLibrary.peekWarp(
+                        .float(time),
+                        .float4(paddedTarget.minX, paddedTarget.minY, paddedTarget.width, paddedTarget.height),
+                        .float4(paddedSource.minX, paddedSource.minY, paddedSource.width, paddedSource.height),
+                        .float(tuning.response),
+                        .float(tuning.damping),
+                        .float(appearing ? bend : -bend),
+                        .float(appearing ? 1 : 0)
+                    ),
+                    maxSampleOffset: CGSize(width: max(paddedTarget.maxX, source.maxX),
+                                            height: max(paddedTarget.maxY, source.maxY))
+                )
+                .opacity(opacity(at: time))
+                .onChange(of: t >= duration) { _, done in
+                    guard done, !finished else { return }
+                    finished = true
+                    completion()
+                }
+        }
+        .task {
+            if reduceMotion {
+                finished = true
+                completion()
+                return
+            }
+            // The first frame builds the window and compiles the shader;
+            // starting the clock after it keeps that time from eating the
+            // start of the motion.
+            try? await Task.sleep(for: .milliseconds(34))
+            start = .now
+        }
+    }
+
+    private var picture: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            Image(nsImage: image)
+                .resizable()
+                .frame(width: target.width, height: target.height)
+                .clipShape(.rect(cornerRadius: QuickLookController.cornerRadius, style: .continuous))
+                // Dia's card shadow; drawn into the picture, it travels and
+                // shrinks with the card.
+                .shadow(color: .black.opacity(0.35), radius: 12, y: 6)
+                .offset(x: target.minX, y: target.minY)
+        }
+    }
+
+    /// Opening shows the card at once, as the row lifting out. Closing fades
+    /// it over the last part of the way, once every row is 60% home.
+    private func opacity(at time: Double) -> Double {
+        guard !appearing else { return 1 }
+        // The slowest row decides: the fade waits until it too is 60% home.
+        let w = 2 * Double.pi / (tuning.response * (1 + 0.6 * abs(bend)))
+        let slowest = 1 - (1 + w * time) * exp(-w * time)
+        let left = min(1, max(0, (1 - slowest) / 0.4))
+        return left * left * (3 - 2 * left)
+    }
+
+    /// The panel and the row, each with room for the shadow, scaled so the
+    /// shadow shrinks into the row with the card.
+    private var paddedTarget: CGRect {
+        target.insetBy(dx: -Self.margin, dy: -Self.margin)
+    }
+
+    private var paddedSource: CGRect {
+        source.insetBy(dx: -Self.margin * source.width / target.width,
+                       dy: -Self.margin * source.height / target.height)
+    }
 }
 
 /// A floating, borderless panel above the library. It never becomes key, so
@@ -182,6 +364,7 @@ private struct QuickLookView: View {
     @Bindable var viewState: LibraryViewState
     let controller: QuickLookController
     @Environment(AppSettings.self) private var settings
+    @Environment(QuickLookChrome.self) private var chrome
     @State private var fillsScreen = false
     /// The style chosen in the bar for a selected family row. It belongs to
     /// the panel, not the library, and resets when the selection moves.
@@ -210,16 +393,39 @@ private struct QuickLookView: View {
                     )
                     // Clears the bar above.
                     .padding(.top, 44)
+                    // The specimen scrolls under the bar and blurs more the
+                    // nearer it gets to the top edge, so the bar stays legible.
+                    .progressiveTopBlur(from: .scrollView, height: Self.blurHeight)
+                }
+                // The system's edge effect draws a visible step; the blur
+                // above replaces it.
+                .scrollEdgeEffectHidden(true, for: .top)
+                // The bar overlays the scroll view, not a safe-area bar: the
+                // scroll view then starts at the window's top edge, so the
+                // blur is measured from there and drawn behind the bar.
+                .overlay(alignment: .top) {
+                    // A light veil of the canvas color under the blur keeps
+                    // the bar's label readable over busy glyphs.
+                    LinearGradient(
+                        colors: [canvasColor.opacity(0.55), canvasColor.opacity(0)],
+                        startPoint: .top, endPoint: .bottom
+                    )
+                    .frame(height: Self.blurHeight)
+                    .allowsHitTesting(false)
+                }
+                .overlay(alignment: .top) {
+                    bar(family: family, face: face, choosesStyle: selected?.face == nil)
                 }
             } else {
                 ContentUnavailableView(String(localized: "No Font Selected"), systemImage: "textformat")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .top) {
+                        bar(family: family, face: face, choosesStyle: selected?.face == nil)
+                    }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(settings.previewBackgroundColor ?? Color(nsColor: .windowBackgroundColor))
-        .overlay(alignment: .top) {
-            bar(family: family, face: face, choosesStyle: selected?.face == nil)
-        }
+        .background(canvasColor)
         .specimenColorScheme(for: settings.previewBackgroundColor)
         .onChange(of: viewState.selection) { chosenFaceID = nil }
     }
@@ -228,16 +434,25 @@ private struct QuickLookView: View {
         settings.previewTextColor ?? Color(nsColor: .labelColor)
     }
 
+    private var canvasColor: Color {
+        settings.previewBackgroundColor ?? Color(nsColor: .windowBackgroundColor)
+    }
+
+    /// How far down the progressive blur reaches: through the bar's 44 pt,
+    /// then fading out below it.
+    static let blurHeight: CGFloat = 80
+
     private func bar(family: FontFamily?, face: FontFace?, choosesStyle: Bool) -> some View {
         HStack(spacing: 10) {
-            barButton(String(localized: "Close"), systemImage: "xmark") {
+            barButton(String(localized: "Close"), systemImage: "xmark", order: 0) {
                 controller.close()
             }
             barButton(
                 fillsScreen ? String(localized: "Restore Size") : String(localized: "Fill Screen"),
                 systemImage: fillsScreen
                     ? "arrow.down.right.and.arrow.up.left"
-                    : "arrow.up.left.and.arrow.down.right"
+                    : "arrow.up.left.and.arrow.down.right",
+                order: 1
             ) {
                 controller.toggleFillScreen()
                 fillsScreen = controller.fillsScreen
@@ -263,7 +478,7 @@ private struct QuickLookView: View {
             Spacer(minLength: 8)
 
             if let url = face?.fileURL {
-                barButton(String(localized: "Show in Finder"), systemImage: "folder") {
+                barButton(String(localized: "Show in Finder"), systemImage: "folder", order: 2) {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
             }
@@ -300,7 +515,9 @@ private struct QuickLookView: View {
         .accessibilityLabel(String(localized: "Style"))
     }
 
-    private func barButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+    /// `order` staggers the button's entrance after the panel lands.
+    private func barButton(_ title: String, systemImage: String, order: Int,
+                           action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 11, weight: .semibold))
@@ -311,6 +528,15 @@ private struct QuickLookView: View {
         .glassEffect(.regular.interactive(), in: .circle)
         .help(title)
         .accessibilityLabel(title)
+        // Pops in from 40%, as Dia's peek controls do, 50 ms apart.
+        .scaleEffect(chrome.controlsShown ? 1 : 0.4)
+        .opacity(chrome.controlsShown ? 1 : 0)
+        .animation(
+            chrome.controlsShown
+                ? .spring(duration: 0.32, bounce: 0.3).delay(Double(order) * 0.05)
+                : nil,
+            value: chrome.controlsShown
+        )
     }
 }
 

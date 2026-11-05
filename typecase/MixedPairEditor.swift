@@ -222,7 +222,10 @@ struct MixedPairEditorView: View {
                                 ["kern", "palt"].contains($0.key)
                             }
                         }
-                        .buttonStyle(.link)
+                        // A link-styled button stays system blue; this one
+                        // takes the palette's tint.
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.tint)
                     }
                 }
                 .padding(12)

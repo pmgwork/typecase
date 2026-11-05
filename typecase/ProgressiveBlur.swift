@@ -1,0 +1,42 @@
+import SwiftUI
+
+/// Where a progressive blur measures its distance from.
+nonisolated enum ProgressiveBlurEdge: Sendable {
+    /// The window's top edge: content passing under the toolbar blurs.
+    case window
+    /// The top edge of the enclosing scroll view.
+    case scrollView
+}
+
+extension View {
+    /// Blurs this view more strongly the closer it is to the top edge, with
+    /// no step between strengths (see `ProgressiveBlur.metal`). Only a view
+    /// inside the blurred band is drawn through the shader.
+    ///
+    /// The shader rasterizes the view, so apply it to SwiftUI-drawn content
+    /// only, never around AppKit-backed controls.
+    func progressiveTopBlur(
+        from edge: ProgressiveBlurEdge = .window,
+        height: CGFloat,
+        radius: CGFloat = 14,
+        isEnabled: Bool = true
+    ) -> some View {
+        visualEffect { content, proxy in
+            let top = switch edge {
+            case .window: proxy.frame(in: .global).minY
+            case .scrollView: proxy.frame(in: .scrollView).minY
+            }
+            return content.layerEffect(
+                ShaderLibrary.progressiveBlur(.float(top), .float(height), .float(radius)),
+                maxSampleOffset: CGSize(width: radius, height: radius),
+                isEnabled: isEnabled && top < height
+            )
+        }
+    }
+}
+
+enum ProgressiveBlur {
+    /// The band under a window toolbar: strongest behind the toolbar, then
+    /// fading out over about as much again below it.
+    static let toolbarHeight: CGFloat = 96
+}

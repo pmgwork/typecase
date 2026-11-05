@@ -78,8 +78,11 @@ final class LibraryViewState {
             query: searchText.trimmingCharacters(in: .whitespacesAndNewlines),
             selection: librarySelection, category: category, activationFilter: activationFilter,
             sortOrder: sortOrder, favoritesFirst: favoritesFirst, activatedFirst: activatedFirst,
+            // The applied coverage, not the text being typed: the list keeps
+            // its current fonts until the new text's coverage is known, then
+            // changes once.
             catalogRevision: catalog.dataRevision, coverageRevision: coverageRevision,
-            coverageText: previewCoverageText
+            coverageText: appliedCoverage?.text ?? ""
         )
     }
 
@@ -88,8 +91,9 @@ final class LibraryViewState {
     }
 
     func coverageFilter(catalog: FontCatalog) -> Set<FontFamily.ID>? {
-        guard !previewCoverageText.isEmpty, let appliedCoverage,
-              appliedCoverage.text == previewCoverageText,
+        // While the next text's coverage is computed, the last applied one
+        // keeps filtering, so fonts do not reappear for a moment.
+        guard let appliedCoverage,
               appliedCoverage.familiesRevision == catalog.familiesRevision else { return nil }
         return appliedCoverage.matches
     }
@@ -97,7 +101,11 @@ final class LibraryViewState {
     /// The first turn only paints the sidebar/loading cover. Even cached
     /// results are installed on the next frame so native list creation cannot
     /// delay that feedback. No artificial minimum loading duration is imposed.
-    func prepare(_ request: LibraryFilterRequest, snapshot: () -> LibraryFilterSnapshot) async {
+    func prepare(
+        _ request: LibraryFilterRequest,
+        snapshot: () -> LibraryFilterSnapshot,
+        install: (() -> Void) -> Void = { $0() }
+    ) async {
         guard !Task.isCancelled else { return }
         preparationSequence &+= 1
         let sequence = preparationSequence
@@ -107,8 +115,10 @@ final class LibraryViewState {
             try Task.checkCancellation()
             guard sequence == preparationSequence else { return }
             if let cached = preparedResults.value(forKey: request) {
-                presentedOutput = cached
-                presentedRequest = request
+                install {
+                    presentedOutput = cached
+                    presentedRequest = request
+                }
                 return
             }
             let input = snapshot()
@@ -126,8 +136,10 @@ final class LibraryViewState {
                                       ids: matches.ids, sectionIsEmpty: matches.sectionIsEmpty,
                                       mixedPairs: matches.mixedPairs)
             preparedResults.insert(output, forKey: request, cost: max(1, output.ids.count))
-            presentedOutput = output
-            presentedRequest = request
+            install {
+                presentedOutput = output
+                presentedRequest = request
+            }
         } catch {
             // Filtering has no I/O failure mode; its only thrown error is
             // cancellation. A cancelled request must never publish results.

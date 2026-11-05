@@ -19,6 +19,7 @@ struct typecaseApp: App {
         // The library is not a tabbed document window; without this, macOS
         // adds Show Tab Bar and Show All Tabs to the View menu.
         NSWindow.allowsAutomaticWindowTabbing = false
+        SpecimenAccent.install()
     }
 
     var body: some Scene {

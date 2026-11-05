@@ -308,11 +308,11 @@ private struct SearchablePopUpList: View {
         }
         .padding(.horizontal, 8)
         .frame(height: SearchablePopUp.rowHeight)
-        .foregroundStyle(isHighlighted ? Color.white : Color.primary)
+        .foregroundStyle(isHighlighted ? Color.specimenHighlightLabel : Color.primary)
         .background {
             if isHighlighted {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(Color.accentColor)
+                    .fill(Color.specimenHighlight)
             }
         }
         .padding(.horizontal, 5)

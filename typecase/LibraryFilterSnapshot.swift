@@ -13,6 +13,15 @@ nonisolated struct LibraryFilterRequest: Hashable, Sendable {
     let catalogRevision: Int
     let coverageRevision: Int
     let coverageText: String
+
+    /// Whether the two requests differ only in the preview text's coverage,
+    /// so the same list loses or regains the fonts that cannot draw it.
+    func differsOnlyInCoverage(from other: Self) -> Bool {
+        self != other && query == other.query && selection == other.selection
+            && category == other.category && activationFilter == other.activationFilter
+            && sortOrder == other.sortOrder && favoritesFirst == other.favoritesFirst
+            && activatedFirst == other.activatedFirst && catalogRevision == other.catalogRevision
+    }
 }
 
 nonisolated struct LibraryFilterOutput: Sendable {

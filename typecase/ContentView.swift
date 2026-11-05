@@ -54,6 +54,8 @@ struct ContentView: View {
         .environment(\.activationTint, Color.activationTint(
             background: settings.previewBackgroundColor, text: settings.previewTextColor
         ))
+        // As the search field's focus ring: the specimen text color.
+        .environment(\.contextMenuRing, settings.previewTextColor?.opacity(0.8))
         // Preserve the principal region so trailing controls stay right-aligned.
         .toolbarTitleDisplayMode(.inline)
         // In full screen the toolbar moves to a window of its own; a visible
@@ -72,6 +74,13 @@ struct ContentView: View {
         }
         // The stored background is read before the app has finished launching.
         .onAppear { settings.applyAppAppearance() }
+        // AppKit's focus rings and carets take the specimen text color too.
+        .onChange(of: settings.previewTextColor, initial: true) { _, ink in
+            SpecimenAccent.ink = ink.map(NSColor.init)
+        }
+        .onChange(of: settings.previewBackgroundColor, initial: true) { _, canvas in
+            SpecimenAccent.canvas = canvas.map(NSColor.init)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { note in
             if note.object as? NSWindow === window { isFullScreen = false }
         }
@@ -720,7 +729,7 @@ private struct Sidebar: View {
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.accentColor, lineWidth: 2)
+                    .stroke(.tint, lineWidth: 2)
                     .padding(4)
                     .allowsHitTesting(false)
             }
@@ -1100,7 +1109,9 @@ private struct FontLibraryView: View {
             presentedContent
                 // Keep row replacement outside the animation transaction;
                 // the reveal below animates only the container's opacity.
-                .transaction { $0.animation = nil }
+                // A preview-text change is the exception: its removed rows
+                // collapse and the rows below close the gap.
+                .transaction { if !$0.animatesLibraryRows { $0.animation = nil } }
                 .opacity(hidesContent ? 0 : 1)
                 .disabled(pending)
                 .accessibilityHidden(pending)
@@ -1125,12 +1136,19 @@ private struct FontLibraryView: View {
             if reduceMotion {
                 revealedSelection = presentedSelection
             } else {
-                withAnimation(.easeOut(duration: 0.1)) { revealedSelection = presentedSelection }
+                withAnimation(.easeOut(duration: 0.2)) { revealedSelection = presentedSelection }
             }
         }
         .task(id: request) {
+            let animatesRows = !reduceMotion
+                && viewState.presentedRequest.map { request.differsOnlyInCoverage(from: $0) } == true
             await viewState.prepare(request) {
                 catalog.libraryFilterSnapshot(coverageMatches: viewState.coverageFilter(catalog: catalog))
+            } install: { apply in
+                guard animatesRows else { return apply() }
+                var transaction = Transaction(animation: .easeInOut(duration: 0.2))
+                transaction.animatesLibraryRows = true
+                withTransaction(transaction, apply)
             }
         }
         // The preview-text editor stays pinned below the font list area, in
@@ -1608,7 +1626,16 @@ private extension View {
     }
 }
 
+extension Transaction {
+    /// Marks the library update whose row insertions and removals animate.
+    @Entry var animatesLibraryRows = false
+}
+
 extension EnvironmentValues {
+    /// The ring AppKit draws around a right-clicked list row; `nil` keeps
+    /// the system's accent-colored one.
+    @Entry var contextMenuRing: Color? = nil
+
     /// The tint of an active font's indicator: the complement of the canvas
     /// color (see `Color.activationTint`), or system green on the default
     /// canvas. An inactive one keeps a faint outline in the text color.
@@ -1691,6 +1718,9 @@ private struct FontFamilyRow: View, Equatable {
                     }
                     Spacer(minLength: 8)
                 }
+                // Only the SwiftUI-drawn text blurs under the toolbar; the
+                // row's buttons are AppKit controls the shader cannot draw.
+                .progressiveTopBlur(height: ProgressiveBlur.toolbarHeight)
                 .togglesOnDoubleClick(toggleExpanded)
                 Button {
                     toggleFavorite()
@@ -1763,6 +1793,7 @@ private struct FontFamilyRow: View, Equatable {
             textColor: previewTextColor
         )
         .frame(maxWidth: .infinity, alignment: .leading)
+        .progressiveTopBlur(height: ProgressiveBlur.toolbarHeight)
         .togglesOnDoubleClick(toggleExpanded)
     }
 
@@ -1915,6 +1946,7 @@ private struct FontStyleRow: View, Equatable {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .progressiveTopBlur(height: ProgressiveBlur.toolbarHeight)
                     .togglesOnDoubleClick(toggleExpanded)
             }
             FontPreviewText(
@@ -1926,6 +1958,7 @@ private struct FontStyleRow: View, Equatable {
                 textColor: previewTextColor
             )
             .frame(maxWidth: .infinity, alignment: .leading)
+            .progressiveTopBlur(height: ProgressiveBlur.toolbarHeight)
             .togglesOnDoubleClick(toggleExpanded)
         }
         .padding(.leading, 12 + Self.indent)
@@ -1977,12 +2010,14 @@ struct TableRowEmphasisConfigurator: NSViewRepresentable {
         let view = Probe()
         view.isEmphasized = isEmphasized
         view.hidesSelectionHighlight = hidesSelectionHighlight
+        view.contextMenuRing = context.environment.contextMenuRing
         return view
     }
 
     func updateNSView(_ view: Probe, context: Context) {
         view.isEmphasized = isEmphasized
         view.hidesSelectionHighlight = hidesSelectionHighlight
+        view.contextMenuRing = context.environment.contextMenuRing
         view.attach()
     }
 
@@ -1993,6 +2028,7 @@ struct TableRowEmphasisConfigurator: NSViewRepresentable {
     final class Probe: NSView {
         var isEmphasized = false
         var hidesSelectionHighlight = false
+        var contextMenuRing: Color?
         weak var observedRow: NSTableRowView?
         var observations: [NSKeyValueObservation] = []
         private var systemSelectionStyle: NSTableView.SelectionHighlightStyle?
@@ -2042,6 +2078,11 @@ struct TableRowEmphasisConfigurator: NSViewRepresentable {
                 systemSelectionStyle = nil
             }
             if row.isEmphasized != isEmphasized { row.isEmphasized = isEmphasized }
+            // The right-click ring takes the specimen text color on a custom
+            // palette; with the system's colors it stays the system's.
+            if let table = row.superview as? NSTableView {
+                ContextMenuHighlight.setColor(contextMenuRing.map(NSColor.init), in: table)
+            }
         }
     }
 }
@@ -2961,11 +3002,11 @@ private struct ComparisonFontPicker: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .foregroundStyle(isHighlighted ? Color.white : Color.primary)
+        .foregroundStyle(isHighlighted ? Color.specimenHighlightLabel : Color.primary)
         .background {
             if isHighlighted {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.accentColor)
+                    .fill(Color.specimenHighlight)
             }
         }
         .contentShape(.rect)
