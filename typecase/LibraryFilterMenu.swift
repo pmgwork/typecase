@@ -38,8 +38,16 @@ struct LibraryFilterMenu: NSViewRepresentable {
             let menu = NSMenu()
             menu.autoenablesItems = false
             let title = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-            title.image = NSImage(systemSymbolName: "line.3.horizontal.decrease.circle",
-                                  accessibilityDescription: String(localized: "Filter"))
+            let symbol = NSImage(systemSymbolName: "line.3.horizontal.decrease.circle",
+                                 accessibilityDescription: String(localized: "Filter"))
+            // A native pop-up button ignores SwiftUI's foreground style, so the
+            // specimen text color is drawn into the symbol, as the other
+            // toolbar items take it.
+            if let ink = settings.previewTextColor {
+                title.image = symbol?.withSymbolConfiguration(.init(paletteColors: [NSColor(ink)]))
+            } else {
+                title.image = symbol
+            }
             menu.addItem(title)
 
             let categories = NSMenu(title: String(localized: "Category"))

@@ -36,6 +36,7 @@ struct GlyphBrowserWindow: View {
 /// not activated are drawn straight from their files through `FontResolver`.
 struct GlyphBrowser: View {
     let catalog: FontCatalog
+    @Environment(AppSettings.self) private var settings
     let family: FontFamily
     @State private var faceID: FontFace.ID?
     @State private var block: GlyphBlock = .all
@@ -73,13 +74,18 @@ struct GlyphBrowser: View {
         HStack(spacing: 0) {
             grid
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background { (settings.previewBackgroundColor ?? .clear).ignoresSafeArea() }
             Divider()
             detail
                 .frame(width: 300)
                 .frame(maxHeight: .infinity)
-                .background(Color(nsColor: .controlBackgroundColor))
+                .background(settings.previewBackgroundColor == nil ? Color(nsColor: .controlBackgroundColor) : .clear)
+                .specimenChrome(for: settings.previewBackgroundColor)
         }
         .frame(minWidth: 860, minHeight: 560)
+        // The window itself takes the canvas color, so nothing white shows
+        // under the toolbar above either column.
+        .background { WindowCanvas(color: settings.previewBackgroundColor) }
         .navigationTitle(family.name)
         .navigationSubtitle(summary)
         // The controls live in the window's own toolbar, where macOS draws
@@ -177,7 +183,8 @@ struct GlyphBrowser: View {
                                 codePoint: codePoint,
                                 font: font,
                                 height: Self.cellHeight,
-                                isSelected: codePoint == selection
+                                isSelected: codePoint == selection,
+                                selectedInk: settings.previewBackgroundColor ?? .white
                             )
                             .equatable()
                             .onTapGesture { selection = codePoint }
@@ -252,7 +259,7 @@ struct GlyphBrowser: View {
                         )
                     )
                     .frame(height: 260)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                    .background(settings.previewBackgroundColor ?? Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -366,11 +373,15 @@ private struct GlyphCell: View, Equatable {
     let font: Font
     let height: CGFloat
     let isSelected: Bool
+    /// The glyph color on the selected cell's tinted fill: the canvas color
+    /// with a chosen specimen palette, white otherwise.
+    let selectedInk: Color
     @State private var isHovered = false
 
     static func == (lhs: GlyphCell, rhs: GlyphCell) -> Bool {
         lhs.codePoint == rhs.codePoint && lhs.font == rhs.font
             && lhs.height == rhs.height && lhs.isSelected == rhs.isSelected
+            && lhs.selectedInk == rhs.selectedInk
     }
 
     var body: some View {
@@ -382,10 +393,10 @@ private struct GlyphCell: View, Equatable {
                 .clipped()
             Text(String(format: "%04X", codePoint))
                 .font(.system(size: 9, design: .monospaced))
-                .foregroundStyle(isSelected ? AnyShapeStyle(.white.opacity(0.8)) : AnyShapeStyle(.tertiary))
+                .foregroundStyle(isSelected ? AnyShapeStyle(selectedInk.opacity(0.8)) : AnyShapeStyle(.tertiary))
                 .padding(.bottom, 6)
         }
-        .foregroundStyle(isSelected ? Color.white : Color.primary)
+        .foregroundStyle(isSelected ? AnyShapeStyle(selectedInk) : AnyShapeStyle(.primary))
         .frame(height: height)
         .background(background)
         .overlay(alignment: .trailing) { GlyphRule(axis: .vertical) }
@@ -394,9 +405,9 @@ private struct GlyphCell: View, Equatable {
         .onHover { isHovered = $0 }
     }
 
-    private var background: Color {
-        if isSelected { return .accentColor }
-        return isHovered ? .primary.opacity(0.07) : .clear
+    private var background: AnyShapeStyle {
+        if isSelected { return AnyShapeStyle(.tint) }
+        return isHovered ? AnyShapeStyle(.primary.opacity(0.07)) : AnyShapeStyle(.clear)
     }
 }
 
@@ -468,7 +479,7 @@ private struct GlyphSpecimen: View {
                 let isBaseline = metric.value == 0
                 context.stroke(
                     line,
-                    with: .color(isBaseline ? .accentColor.opacity(0.7) : .secondary.opacity(0.3)),
+                    with: isBaseline ? .style(.tint.opacity(0.7)) : .style(.secondary.opacity(0.3)),
                     lineWidth: isBaseline ? 1 : 0.5
                 )
                 // Skip labels that would collide with the one above.
@@ -489,7 +500,7 @@ private struct GlyphSpecimen: View {
                     line.addLine(to: CGPoint(x: x, y: size.height))
                     context.stroke(
                         line,
-                        with: .color(.secondary.opacity(0.3)),
+                        with: .style(.secondary.opacity(0.3)),
                         style: StrokeStyle(lineWidth: 0.5, dash: [3, 3])
                     )
                 }
@@ -498,7 +509,7 @@ private struct GlyphSpecimen: View {
             if let glyph, let outline = CTFontCreatePathForGlyph(font, glyph, nil) {
                 let transform = CGAffineTransform(translationX: origin, y: baseline)
                     .scaledBy(x: scale, y: -scale)
-                context.fill(Path(outline).applying(transform), with: .color(.primary))
+                context.fill(Path(outline).applying(transform), with: .foreground)
             } else {
                 context.draw(
                     Text(character).font(textFont),

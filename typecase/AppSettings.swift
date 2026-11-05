@@ -26,11 +26,17 @@ final class AppSettings {
     /// The colors of the font specimens, chosen from the toolbar. `nil` follows
     /// the system appearance; a chosen color stays fixed across appearances.
     var previewBackgroundColor: Color? {
-        didSet { store(previewBackgroundColor, forKey: Key.previewBackgroundColor) }
+        didSet {
+            storePreviewColorsSoon()
+            applyAppAppearance()
+        }
     }
     var previewTextColor: Color? {
-        didSet { store(previewTextColor, forKey: Key.previewTextColor) }
+        didSet { storePreviewColorsSoon() }
     }
+    /// A drag across the color picker changes the colors many times a second;
+    /// they are written to the defaults once it settles.
+    @ObservationIgnored private var pendingColorStore: DispatchWorkItem?
     var favoritesFirst: Bool {
         didSet { defaults.set(favoritesFirst, forKey: Key.favoritesFirst) }
     }
@@ -358,7 +364,262 @@ private extension AppSettings {
     }
 }
 
-private extension Color {
+/// The specimen color pairs offered in the toolbar's color popover and menu.
+enum PreviewColorPreset: CaseIterable, Identifiable {
+    // Shown four to a row: light pairs first, then dark ones.
+    case system, light, sepia, rose
+    case cream, mint, sky, lavender
+    case dark, midnight, blackboard, blueprint
+    case black, amber, plum, wine
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .system: String(localized: "System")
+        case .light: String(localized: "Light")
+        case .dark: String(localized: "Dark")
+        case .sepia: String(localized: "Sepia")
+        case .rose: String(localized: "Rose")
+        case .midnight: String(localized: "Midnight")
+        case .blackboard: String(localized: "Blackboard")
+        case .blueprint: String(localized: "Blueprint")
+        case .cream: String(localized: "Cream")
+        case .mint: String(localized: "Mint")
+        case .sky: String(localized: "Sky")
+        case .lavender: String(localized: "Lavender")
+        case .black: String(localized: "Black")
+        case .amber: String(localized: "Amber")
+        case .plum: String(localized: "Plum")
+        case .wine: String(localized: "Wine")
+        }
+    }
+
+    var background: Color? {
+        switch self {
+        case .system: nil
+        case .light: .white
+        case .dark: Color(red: 0.11, green: 0.11, blue: 0.12)
+        case .sepia: Color(specimenHex: "#F4ECD8")
+        case .rose: Color(specimenHex: "#FBEAEC")
+        case .midnight: Color(specimenHex: "#14213D")
+        case .blackboard: Color(specimenHex: "#263A30")
+        case .blueprint: Color(specimenHex: "#1F4E8C")
+        case .cream: Color(specimenHex: "#FBF6EA")
+        case .mint: Color(specimenHex: "#E4F3EA")
+        case .sky: Color(specimenHex: "#E5EFFA")
+        case .lavender: Color(specimenHex: "#EDE8F8")
+        case .black: .black
+        case .amber: Color(specimenHex: "#1A1408")
+        case .plum: Color(specimenHex: "#2E1A2F")
+        case .wine: Color(specimenHex: "#4A1A26")
+        }
+    }
+
+    var text: Color? {
+        switch self {
+        case .system: nil
+        case .light: .black
+        case .dark: .white
+        case .sepia: Color(specimenHex: "#5B4636")
+        case .rose: Color(specimenHex: "#7A2E3B")
+        case .midnight: Color(specimenHex: "#E8EDF5")
+        case .blackboard: Color(specimenHex: "#EEF1E4")
+        case .blueprint: Color(specimenHex: "#FFFFFF")
+        case .cream: Color(specimenHex: "#3A3226")
+        case .mint: Color(specimenHex: "#1F4D3A")
+        case .sky: Color(specimenHex: "#1D3B5C")
+        case .lavender: Color(specimenHex: "#3E3366")
+        case .black: .white
+        case .amber: Color(specimenHex: "#FFB54A")
+        case .plum: Color(specimenHex: "#F2DDEB")
+        case .wine: Color(specimenHex: "#F6E3D3")
+        }
+    }
+
+    /// Compared through the stored hex form, so a preset still matches after
+    /// its colors were saved and read back.
+    func matches(background: Color?, text: Color?) -> Bool {
+        background?.specimenHexString == self.background?.specimenHexString
+            && text?.specimenHexString == self.text?.specimenHexString
+    }
+}
+
+extension AppSettings {
+    func apply(_ preset: PreviewColorPreset) {
+        setPreviewColors(background: preset.background, text: preset.text)
+    }
+
+    var activePreviewColorPreset: PreviewColorPreset? {
+        PreviewColorPreset.allCases.first {
+            $0.matches(background: previewBackgroundColor, text: previewTextColor)
+        }
+    }
+}
+
+extension AppSettings {
+    /// The whole app takes the appearance of the chosen specimen background,
+    /// so the sidebar, inspector, toolbar, menus, and popovers read as one
+    /// surface with the specimens. With no chosen background it follows macOS.
+    func applyAppAppearance() {
+        guard let app = NSApp else { return }
+        let name: NSAppearance.Name? = previewBackgroundColor.map {
+            $0.specimenColorScheme == .dark ? .darkAqua : .aqua
+        }
+        // Setting the appearance redraws every window, even with the same
+        // value, so it is only set when the light/dark choice changes.
+        guard app.appearance?.name != name else { return }
+        app.appearance = name.flatMap(NSAppearance.init(named:))
+    }
+
+    func storePreviewColorsSoon() {
+        pendingColorStore?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            store(previewBackgroundColor, forKey: Key.previewBackgroundColor)
+            store(previewTextColor, forKey: Key.previewTextColor)
+        }
+        pendingColorStore = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+}
+
+extension View {
+    /// Paints the app's chrome (sidebar, inspector) a shade of the chosen
+    /// specimen background, set slightly apart from the canvas.
+    func specimenChrome(for background: Color?) -> some View {
+        modifier(SpecimenChromeModifier(background: background))
+    }
+
+    /// Matches the appearance of the views inside to a chosen specimen
+    /// background, so labels and controls stay legible on it. With no chosen
+    /// background the system appearance is kept.
+    func specimenColorScheme(for background: Color?) -> some View {
+        modifier(SpecimenColorSchemeModifier(background: background))
+    }
+}
+
+extension View {
+    /// Inks the app's labels and controls with the chosen specimen text
+    /// color: `.primary` and `.secondary` styles derive from it, and the tint
+    /// colors sliders, toggles, and selection accents.
+    func specimenInk(for text: Color?) -> some View {
+        modifier(SpecimenInkModifier(text: text))
+    }
+}
+
+private struct SpecimenInkModifier: ViewModifier {
+    let text: Color?
+
+    // One view structure for both states: an `if` here would give the custom
+    // and system palettes different identities, so switching between them
+    // would rebuild the whole window and flash.
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(text.map(AnyShapeStyle.init) ?? AnyShapeStyle(.primary))
+            .tint(text)
+    }
+}
+
+private struct SpecimenChromeModifier: ViewModifier {
+    let background: Color?
+
+    /// Kept structurally identical with and without a background, like
+    /// `SpecimenInkModifier`, so the sidebar and inspector are not rebuilt.
+    func body(content: Content) -> some View {
+        content
+            .scrollContentBackground(background == nil ? .automatic : .hidden)
+            .background { (shade ?? .clear).ignoresSafeArea() }
+    }
+
+    private var shade: Color? {
+        background.map { background in
+            background.mix(with: background.specimenColorScheme == .dark ? .white : .black, by: 0.05, in: .device)
+        }
+    }
+}
+
+private struct SpecimenColorSchemeModifier: ViewModifier {
+    let background: Color?
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        content.environment(\.colorScheme, background?.specimenColorScheme ?? colorScheme)
+    }
+}
+
+extension Color {
+    /// The appearance whose labels read on this color as a background:
+    /// light on light colors, dark on dark ones (by relative luminance).
+    var specimenColorScheme: ColorScheme {
+        relativeLuminance > 0.18 ? .light : .dark
+    }
+
+    /// WCAG relative luminance in sRGB; 0 for black, 1 for white.
+    var relativeLuminance: Double {
+        guard let srgb = NSColor(self).usingColorSpace(.sRGB) else { return 0 }
+        func linear(_ c: CGFloat) -> Double {
+            Double(c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4))
+        }
+        return 0.2126 * linear(srgb.redComponent)
+            + 0.7152 * linear(srgb.greenComponent)
+            + 0.0722 * linear(srgb.blueComponent)
+    }
+
+    /// The tint of the activation indicators on a specimen canvas: the
+    /// complement of the background's hue, at a lightness taken from the
+    /// text color so it reads like the text does. Gray, white, or black
+    /// backgrounds have no hue to complement and keep system green.
+    static func activationTint(background: Color?, text: Color?) -> Color {
+        guard let background, let bg = NSColor(background).usingColorSpace(.sRGB) else { return .green }
+        let r = bg.redComponent, g = bg.greenComponent, b = bg.blueComponent
+        let high = max(r, g, b), low = min(r, g, b)
+        let lightness = (high + low) / 2
+        let chroma = high - low
+        let saturation = chroma == 0 ? 0 : chroma / (1 - abs(2 * lightness - 1))
+        guard saturation >= 0.1 else { return .green }
+
+        var hue: CGFloat
+        if high == r { hue = ((g - b) / chroma).truncatingRemainder(dividingBy: 6) }
+        else if high == g { hue = (b - r) / chroma + 2 }
+        else { hue = (r - g) / chroma + 4 }
+        hue = (hue / 6 + 0.5).truncatingRemainder(dividingBy: 1)
+        if hue < 0 { hue += 1 }
+
+        // Pull the text's lightness toward the middle: as light as the text,
+        // the tint would wash out to a near-white.
+        let textLightness: CGFloat
+        if let text, let ink = NSColor(text).usingColorSpace(.sRGB) {
+            let inkHigh = max(ink.redComponent, ink.greenComponent, ink.blueComponent)
+            let inkLow = min(ink.redComponent, ink.greenComponent, ink.blueComponent)
+            textLightness = (inkHigh + inkLow) / 2
+        } else {
+            textLightness = background.specimenColorScheme == .dark ? 0.95 : 0.1
+        }
+        let targetLightness = 0.5 + (textLightness - 0.5) * 0.65
+        // Strong complements side by side shimmer at their edge.
+        let targetSaturation: CGFloat = 0.45
+        return Color(hue: hue, saturation: targetSaturation, lightness: targetLightness)
+    }
+
+    /// An sRGB color from HSL components, each in 0...1.
+    init(hue: CGFloat, saturation: CGFloat, lightness: CGFloat) {
+        let chroma = (1 - abs(2 * lightness - 1)) * saturation
+        let sector = hue * 6
+        let x = chroma * (1 - abs(sector.truncatingRemainder(dividingBy: 2) - 1))
+        let (r, g, b): (CGFloat, CGFloat, CGFloat)
+        switch sector {
+        case ..<1: (r, g, b) = (chroma, x, 0)
+        case ..<2: (r, g, b) = (x, chroma, 0)
+        case ..<3: (r, g, b) = (0, chroma, x)
+        case ..<4: (r, g, b) = (0, x, chroma)
+        case ..<5: (r, g, b) = (x, 0, chroma)
+        default: (r, g, b) = (chroma, 0, x)
+        }
+        let m = lightness - chroma / 2
+        self.init(.sRGB, red: Double(r + m), green: Double(g + m), blue: Double(b + m))
+    }
+
     /// The color as an sRGB hex string, or `nil` when it cannot be converted.
     var specimenHexString: String? {
         guard let srgb = NSColor(self).usingColorSpace(.sRGB) else { return nil }

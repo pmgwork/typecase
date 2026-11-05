@@ -88,6 +88,7 @@ struct MixedPairEditorView: View {
                 .safeAreaInset(edge: .bottom, spacing: 0) { partLegend }
         }
         .frame(minWidth: 820, minHeight: 520)
+        .specimenColorScheme(for: settings.previewBackgroundColor)
         // The chosen specimen background paints the whole window, so the rows
         // and the specimen sit on the same canvas the library uses.
         .background(canvasColor)
@@ -750,7 +751,9 @@ struct NewMixedPairButton: View {
 /// Applies once per color: rewriting the window's background mid-layout (e.g.
 /// during the sidebar toggle animation) interrupts the animation and takes the
 /// window frame with it.
-private struct WindowCanvas: NSViewRepresentable {
+/// Paints the hosting window itself, so the area under the titlebar and
+/// toolbar takes the specimen background too.
+struct WindowCanvas: NSViewRepresentable {
     let color: Color?
 
     func makeNSView(context: Context) -> NSView {

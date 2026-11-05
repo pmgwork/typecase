@@ -24,7 +24,10 @@ struct typecaseApp: App {
     var body: some Scene {
         // One library window: a second one adds nothing a font manager needs.
         Window("TypeCase", id: LibraryWindows.id) {
+            // The chosen specimen text color inks the whole window, toolbar
+            // included, so the chrome and the specimens share one palette.
             ContentView()
+                .specimenInk(for: settings.previewTextColor)
                 .environment(catalog)
                 .environment(settings)
                 .environmentObject(mixedPairDraft)
@@ -52,6 +55,7 @@ struct typecaseApp: App {
 
         Window(String(localized: "New Mixed Pair"), id: MixedPairWindow.id) {
             MixedPairEditorView(catalog: catalog)
+                .specimenInk(for: settings.previewTextColor)
                 .environment(settings)
                 .environmentObject(mixedPairDraft)
         }
@@ -61,6 +65,8 @@ struct typecaseApp: App {
 
         WindowGroup(String(localized: "Glyphs"), id: GlyphWindow.id, for: FontFamily.ID.self) { $familyID in
             GlyphBrowserWindow(catalog: catalog, familyID: familyID)
+                .specimenInk(for: settings.previewTextColor)
+                .environment(settings)
         }
         .defaultSize(width: 1040, height: 720)
         .defaultPosition(.center)

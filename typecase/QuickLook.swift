@@ -220,6 +220,7 @@ private struct QuickLookView: View {
         .overlay(alignment: .top) {
             bar(family: family, face: face, choosesStyle: selected?.face == nil)
         }
+        .specimenColorScheme(for: settings.previewBackgroundColor)
         .onChange(of: viewState.selection) { chosenFaceID = nil }
     }
 

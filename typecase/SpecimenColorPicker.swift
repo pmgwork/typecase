@@ -6,6 +6,8 @@ struct SpecimenColorPicker<Label: View>: View {
     @Binding var color: Color?
     let fallback: Color
     let title: String
+    /// The other specimen color, which this one is measured against.
+    let counterpart: Color
     @ViewBuilder var label: () -> Label
     @State private var isPresented = false
 
@@ -15,7 +17,10 @@ struct SpecimenColorPicker<Label: View>: View {
             .accessibilityLabel(title)
             .help(title)
             .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-                SpecimenColorPopover(color: $color, fallback: fallback, title: title)
+                SpecimenColorPopover(
+                    color: $color, fallback: fallback, title: title,
+                    counterpart: counterpart
+                )
             }
     }
 }
@@ -25,10 +30,12 @@ private struct SpecimenColorPopover: View {
     @Binding var color: Color?
     let fallback: Color
     let title: String
+    let counterpart: Color
     @State private var hue = 0.0
     @State private var saturation = 0.0
     @State private var brightness = 1.0
     @State private var lastWrittenColor: Color?
+    @State private var publishScheduled = false
     @State private var activeRegion: Region?
     @FocusState private var pickerFocused: Bool
 
@@ -36,10 +43,13 @@ private struct SpecimenColorPopover: View {
     private enum Region { case ring, field }
 
     private let outer: CGFloat = 248
-    private let ringWidth: CGFloat = 34
-    private let gap: CGFloat = 6
-    private let ringHandle: CGFloat = 42
-    private let fieldHandle: CGFloat = 26
+    private let ringWidth: CGFloat = 16
+    private let gap: CGFloat = 8
+    /// Sits on the ring, a little wider than it so it stays easy to grab.
+    private var ringHandle: CGFloat { ringWidth + 8 }
+    private let fieldHandle: CGFloat = 20
+    /// Body text needs 4.5:1 against its background (WCAG AA).
+    private let minimumContrast = 4.5
     private let fieldCornerRadius: CGFloat = 12
 
     /// The field is a rounded square as large as the ring's inner circle
@@ -53,30 +63,9 @@ private struct SpecimenColorPopover: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            Text(title)
-                .font(.headline)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            header
             picker
-            Button(String(localized: "Use System Color")) {
-                color = nil
-                synchronize()
-            }
-            .controlSize(.small)
-            .disabled(color == nil)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Divider()
-
-            // Presets set both specimen colors at once.
-            HStack {
-                Button(String(localized: "System")) { settings.setPreviewColors(background: nil, text: nil) }
-                Button(String(localized: "Light")) { settings.setPreviewColors(background: .white, text: .black) }
-                Button(String(localized: "Dark")) {
-                    settings.setPreviewColors(background: Color(red: 0.11, green: 0.11, blue: 0.12), text: .white)
-                }
-            }
-            .controlSize(.small)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            presets
         }
         .padding(20)
         .frame(width: outer + 40)
@@ -90,6 +79,129 @@ private struct SpecimenColorPopover: View {
         }
     }
 
+    // MARK: - Header and presets
+
+    /// The title with a reset button that returns this color to the system's.
+    private var header: some View {
+        HStack {
+            Text(title)
+                .font(.headline)
+            Spacer()
+            Button {
+                color = nil
+                synchronize()
+            } label: {
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 22, height: 22)
+                    .background(.quaternary, in: .circle)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .opacity(color == nil ? 0.35 : 1)
+            .disabled(color == nil)
+            .accessibilityLabel(String(localized: "Use System Color"))
+            .help(String(localized: "Use System Color"))
+        }
+    }
+
+    /// Presets set both specimen colors at once; each tile previews its pair.
+    private var presets: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 8) {
+                ForEach(PreviewColorPreset.allCases) { preset in
+                    PresetTile(preset: preset, isSelected: settings.activePreviewColorPreset == preset) {
+                        withAnimation(.snappy(duration: 0.2)) { settings.apply(preset) }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Contrast
+
+    private var counterpartLuminance: Double { counterpart.relativeLuminance }
+
+    /// Hatches the part of the field whose contrast with the other color falls
+    /// below 4.5:1, edged by a fine line where it crosses that level. The
+    /// hatch alternates light and dark strokes so it reads on any color.
+    private var contrastBoundary: some View {
+        let hue = hue
+        let other = counterpartLuminance
+        let limit = minimumContrast
+        return Canvas { context, size in
+            // Too close in lightness: between these two luminances.
+            let lower = (other + 0.05) / limit - 0.05
+            let upper = limit * (other + 0.05) - 0.05
+            let steps = 64
+            func point(_ saturation: Double, _ brightness: Double) -> CGPoint {
+                CGPoint(x: saturation * size.width, y: (1 - brightness) * size.height)
+            }
+
+            // Each column's insufficient span of brightness, or nil if none.
+            let spans: [(saturation: Double, low: Double, high: Double)?] = (0...steps).map { step in
+                let saturation = Double(step) / Double(steps)
+                let low: Double
+                if lower <= 0 {
+                    low = 0
+                } else if let reached = HueScale.brightness(reaching: lower, hue: hue, saturation: saturation) {
+                    low = reached
+                } else {
+                    return nil
+                }
+                let high = upper >= 1
+                    ? 1
+                    : HueScale.brightness(reaching: upper, hue: hue, saturation: saturation) ?? 1
+                return high > low ? (saturation, low, high) : nil
+            }
+
+            // Contiguous columns form one region; its edges are the boundaries.
+            var region = Path()
+            var edges = Path()
+            var run: [(saturation: Double, low: Double, high: Double)] = []
+            func closeRun() {
+                guard run.count > 1 else { run = []; return }
+                region.move(to: point(run[0].saturation, run[0].high))
+                for column in run.dropFirst() { region.addLine(to: point(column.saturation, column.high)) }
+                for column in run.reversed() { region.addLine(to: point(column.saturation, column.low)) }
+                region.closeSubpath()
+                if upper < 1 {
+                    edges.move(to: point(run[0].saturation, run[0].high))
+                    for column in run.dropFirst() { edges.addLine(to: point(column.saturation, column.high)) }
+                }
+                if lower > 0 {
+                    edges.move(to: point(run[0].saturation, run[0].low))
+                    for column in run.dropFirst() { edges.addLine(to: point(column.saturation, column.low)) }
+                }
+                run = []
+            }
+            for span in spans {
+                if let span { run.append(span) } else { closeRun() }
+            }
+            closeRun()
+            guard !region.isEmpty else { return }
+
+            context.drawLayer { layer in
+                layer.clip(to: region)
+                layer.fill(region, with: .color(.black.opacity(0.08)))
+                var hatch = Path()
+                let spacing: CGFloat = 6
+                var x = -size.height
+                while x < size.width {
+                    hatch.move(to: CGPoint(x: x, y: size.height))
+                    hatch.addLine(to: CGPoint(x: x + size.height, y: 0))
+                    x += spacing
+                }
+                layer.stroke(hatch, with: .color(.black.opacity(0.18)), lineWidth: 1)
+                layer.stroke(hatch.offsetBy(dx: 1, dy: 0), with: .color(.white.opacity(0.4)), lineWidth: 1)
+            }
+            context.stroke(edges, with: .color(.black.opacity(0.25)), style: StrokeStyle(lineWidth: 2.5, lineJoin: .round))
+            context.stroke(edges, with: .color(.white.opacity(0.95)), style: StrokeStyle(lineWidth: 1, lineJoin: .round))
+        }
+        .allowsHitTesting(false)
+    }
+
     // MARK: - Picker
 
     private var picker: some View {
@@ -101,6 +213,9 @@ private struct SpecimenColorPopover: View {
         .contentShape(.circle)
         .gesture(selectionGesture)
         .focusable()
+        // The system focus ring outlines the whole wheel; the handles already
+        // show where the arrow keys act.
+        .focusEffectDisabled()
         .focused($pickerFocused)
         // ← → turn the hue ring; with Shift they move across the field's
         // saturation axis. ↑ ↓ move along its brightness axis.
@@ -128,22 +243,15 @@ private struct SpecimenColorPopover: View {
     /// runs clockwise, matching the angle-to-hue conversion of the drag.
     private var hueRing: some View {
         let radius = (outer - ringWidth) / 2
-        let angle = hue * 2 * .pi
+        let angle = HueScale.angle(forHue: hue) * 2 * .pi
         return Circle()
             .strokeBorder(
-                AngularGradient(
-                    colors: (0...12).map { Color(hue: 1 - Double($0) / 12, saturation: 1, brightness: 1) },
-                    center: .center
-                ),
+                AngularGradient(stops: HueScale.gradientStops, center: .center),
                 lineWidth: ringWidth
             )
             .frame(width: outer, height: outer)
             .overlay {
-                Circle()
-                    .fill(Color(hue: hue, saturation: 1, brightness: 1))
-                    .frame(width: ringHandle, height: ringHandle)
-                    .overlay(Circle().strokeBorder(.white, lineWidth: 3))
-                    .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
+                PickerHandle(fill: Color(hue: hue, saturation: 1, brightness: 1), diameter: ringHandle)
                     .offset(x: cos(angle) * radius, y: -sin(angle) * radius)
                     .allowsHitTesting(false)
             }
@@ -159,15 +267,16 @@ private struct SpecimenColorPopover: View {
             LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
         }
         .frame(width: fieldSide, height: fieldSide)
+        .overlay { contrastBoundary }
         .clipShape(RoundedRectangle(cornerRadius: fieldCornerRadius, style: .continuous))
         .shadow(color: .black.opacity(0.25), radius: 4, y: 2)
         .overlay {
-            Circle()
-                .strokeBorder(.white, lineWidth: 2.5)
-                .frame(width: fieldHandle, height: fieldHandle)
-                .shadow(color: .black.opacity(0.4), radius: 1, y: 1)
-                .offset(x: offset.width, y: offset.height)
-                .allowsHitTesting(false)
+            PickerHandle(
+                fill: Color(hue: hue, saturation: saturation, brightness: brightness),
+                diameter: fieldHandle
+            )
+            .offset(x: offset.width, y: offset.height)
+            .allowsHitTesting(false)
         }
     }
 
@@ -207,7 +316,7 @@ private struct SpecimenColorPopover: View {
         let x = point.x - center.x
         let y = center.y - point.y
         guard hypot(x, y) > 0.5 else { return }
-        hue = (atan2(y, x) / (2 * .pi) + 1).truncatingRemainder(dividingBy: 1)
+        hue = HueScale.hue(forAngle: (atan2(y, x) / (2 * .pi) + 1).truncatingRemainder(dividingBy: 1))
         publish()
     }
 
@@ -257,10 +366,18 @@ private struct SpecimenColorPopover: View {
         publish()
     }
 
+    /// The handles follow the pointer at once, but the color reaches the rest
+    /// of the app at most about 30 times a second: every change re-renders
+    /// the specimens, sidebar, and inspector. The last change always lands.
     private func publish() {
-        let next = Color(hue: hue, saturation: saturation, brightness: brightness)
-        lastWrittenColor = next
-        color = next
+        guard !publishScheduled else { return }
+        publishScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 30) {
+            publishScheduled = false
+            let next = Color(hue: hue, saturation: saturation, brightness: brightness)
+            lastWrittenColor = next
+            color = next
+        }
     }
 
     private func synchronize() {
@@ -269,5 +386,182 @@ private struct SpecimenColorPopover: View {
         saturation = rgb.saturationComponent
         brightness = rgb.brightnessComponent
         lastWrittenColor = color
+    }
+}
+
+/// A preset as a small specimen: "Aa" in the preset's text color on its
+/// background. The system preset is split into its light and dark forms.
+private struct PresetTile: View {
+    let preset: PreviewColorPreset
+    let isSelected: Bool
+    let action: () -> Void
+    @State private var isHovered = false
+
+    private let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+
+    var body: some View {
+        Button(action: action) {
+            swatch
+                    .frame(height: 34)
+                    .frame(maxWidth: .infinity)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(.primary.opacity(0.12), lineWidth: 1))
+                    .padding(3)
+                    .overlay {
+                        // The ring takes the label color (the specimen text
+                        // color when one is chosen), not the system accent,
+                        // so it belongs to the palette it marks.
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(.primary.opacity(0.85), lineWidth: 1.5)
+                            .opacity(isSelected ? 1 : 0)
+                    }
+                    .scaleEffect(isHovered && !isSelected ? 1.03 : 1)
+                    .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) { isHovered = hovering }
+        }
+        // The name shows on hover; the swatch itself is the label.
+        .help(preset.title)
+        .accessibilityLabel(preset.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    @ViewBuilder private var swatch: some View {
+        switch preset {
+        case .system:
+            HStack(spacing: 0) {
+                sample("A", background: PreviewColorPreset.light.background, text: PreviewColorPreset.light.text,
+                       alignment: .trailing)
+                sample("a", background: PreviewColorPreset.dark.background, text: PreviewColorPreset.dark.text,
+                       alignment: .leading)
+            }
+        default:
+            sample("Aa", background: preset.background, text: preset.text, alignment: .center)
+        }
+    }
+
+    private func sample(_ string: String, background: Color?, text: Color?, alignment: Alignment) -> some View {
+        Text(string)
+            .font(.system(size: 15, weight: .medium, design: .serif))
+            .foregroundStyle(text ?? .primary)
+            .padding(.horizontal, alignment == .center ? 0 : 1)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+            .background(background ?? .clear)
+    }
+}
+
+/// A draggable handle: filled with the color it picks, ringed in white with a
+/// thin dark outline so it reads on light and dark colors alike.
+private struct PickerHandle: View {
+    let fill: Color
+    let diameter: CGFloat
+
+    var body: some View {
+        Circle()
+            .fill(fill)
+            .overlay(Circle().strokeBorder(.white, lineWidth: 2.5))
+            .overlay(Circle().strokeBorder(.black.opacity(0.3), lineWidth: 0.5))
+            .frame(width: diameter, height: diameter)
+            .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
+    }
+}
+
+/// Places hues around the ring by their perceived hue (OKLCH) rather than
+/// evenly by HSB hue, which leaves green and cyan wide and yellow thin. The
+/// perceived hue doubles back slightly around blue, so it is blended with
+/// the even spacing to keep the mapping one-to-one.
+enum HueScale {
+    private static let samples = 360
+    /// The ring angle (0...1, counterclockwise from 3 o'clock) of each HSB
+    /// hue sample, increasing from 0 to 1.
+    private static let angles: [Double] = {
+        let red = perceivedHue(rgb(hue: 0, saturation: 1, brightness: 1))
+        return (0...samples).map { index in
+            let hue = Double(index) / Double(samples)
+            guard index < samples else { return 1 }
+            let perceived = (perceivedHue(rgb(hue: hue, saturation: 1, brightness: 1)) - red + 1)
+                .truncatingRemainder(dividingBy: 1)
+            return 0.6 * perceived + 0.4 * hue
+        }
+    }()
+
+    static func angle(forHue hue: Double) -> Double {
+        interpolate(hue, from: (0...samples).map { Double($0) / Double(samples) }, to: angles)
+    }
+
+    static func hue(forAngle angle: Double) -> Double {
+        interpolate(angle, from: angles, to: (0...samples).map { Double($0) / Double(samples) })
+    }
+
+    /// SwiftUI's angular gradient runs clockwise, the ring counterclockwise.
+    static let gradientStops: [Gradient.Stop] = stride(from: 0, through: samples, by: 6).map { index in
+        let hue = Double(index) / Double(samples)
+        return Gradient.Stop(color: Color(hue: hue, saturation: 1, brightness: 1), location: 1 - angles[index])
+    }.reversed()
+
+    private static func interpolate(_ value: Double, from xs: [Double], to ys: [Double]) -> Double {
+        let value = min(max(value, 0), 1)
+        var low = 0, high = xs.count - 1
+        while high - low > 1 {
+            let mid = (low + high) / 2
+            if xs[mid] <= value { low = mid } else { high = mid }
+        }
+        let span = xs[high] - xs[low]
+        let t = span > 0 ? (value - xs[low]) / span : 0
+        return ys[low] + (ys[high] - ys[low]) * t
+    }
+
+    static func rgb(hue: Double, saturation: Double, brightness: Double) -> SIMD3<Double> {
+        let h = (hue - hue.rounded(.down)) * 6
+        let f = h - h.rounded(.down)
+        let p = brightness * (1 - saturation)
+        let q = brightness * (1 - saturation * f)
+        let t = brightness * (1 - saturation * (1 - f))
+        switch Int(h) % 6 {
+        case 0: return [brightness, t, p]
+        case 1: return [q, brightness, p]
+        case 2: return [p, brightness, t]
+        case 3: return [p, q, brightness]
+        case 4: return [t, p, brightness]
+        default: return [brightness, p, q]
+        }
+    }
+
+    private static func linear(_ c: Double) -> Double {
+        c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    /// WCAG relative luminance of an sRGB color.
+    static func luminance(_ rgb: SIMD3<Double>) -> Double {
+        0.2126 * linear(rgb.x) + 0.7152 * linear(rgb.y) + 0.0722 * linear(rgb.z)
+    }
+
+    /// The brightness at which a hue and saturation reach a luminance, or
+    /// `nil` when even full brightness stays darker.
+    static func brightness(reaching target: Double, hue: Double, saturation: Double) -> Double? {
+        guard luminance(rgb(hue: hue, saturation: saturation, brightness: 1)) >= target else { return nil }
+        var low = 0.0, high = 1.0
+        for _ in 0..<20 {
+            let mid = (low + high) / 2
+            if luminance(rgb(hue: hue, saturation: saturation, brightness: mid)) < target {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        return (low + high) / 2
+    }
+
+    /// The OKLCH hue, as a fraction of a turn.
+    private static func perceivedHue(_ rgb: SIMD3<Double>) -> Double {
+        let r = linear(rgb.x), g = linear(rgb.y), b = linear(rgb.z)
+        let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+        let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+        let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+        let a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+        let bb = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        return (atan2(bb, a) / (2 * .pi) + 1).truncatingRemainder(dividingBy: 1)
     }
 }

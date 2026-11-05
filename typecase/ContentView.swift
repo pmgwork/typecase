@@ -13,6 +13,12 @@ struct ContentView: View {
     @State private var searchFocused = false
     @State private var isFullScreen = false
 
+    /// Toolbar items live outside the window content, so they do not inherit
+    /// the specimen text color and take it here.
+    private var toolbarInk: Color {
+        settings.previewTextColor ?? .primary
+    }
+
     private var toolbarColor: Color {
         settings.previewBackgroundColor ?? Color(nsColor: .windowBackgroundColor)
     }
@@ -31,6 +37,7 @@ struct ContentView: View {
         @Bindable var settings = settings
         NavigationSplitView(columnVisibility: $columnVisibility) {
             Sidebar(catalog: catalog, viewState: viewState)
+                .specimenChrome(for: settings.previewBackgroundColor)
                 .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 260)
         } detail: {
             // The inspector belongs to the detail column. Attached to the whole
@@ -39,10 +46,14 @@ struct ContentView: View {
             FontLibraryView(catalog: catalog, viewState: viewState)
                 .inspector(isPresented: $inspectorVisible) {
                     FontInspector(catalog: catalog, viewState: viewState, comparisonVisible: $comparisonVisible)
+                        .specimenChrome(for: settings.previewBackgroundColor)
                         .inspectorColumnWidth(min: 280, ideal: 320, max: 400)
                 }
         }
         .navigationTitle("TypeCase")
+        .environment(\.activationTint, Color.activationTint(
+            background: settings.previewBackgroundColor, text: settings.previewTextColor
+        ))
         // Preserve the principal region so trailing controls stay right-aligned.
         .toolbarTitleDisplayMode(.inline)
         // In full screen the toolbar moves to a window of its own; a visible
@@ -59,6 +70,8 @@ struct ContentView: View {
         .onChange(of: settings.previewBackgroundColor) {
             if isFullScreen { paintFullScreenToolbar() }
         }
+        // The stored background is read before the app has finished launching.
+        .onAppear { settings.applyAppAppearance() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { note in
             if note.object as? NSWindow === window { isFullScreen = false }
         }
@@ -92,6 +105,7 @@ struct ContentView: View {
             // navigation items stay on the leading side.
             ToolbarItem(placement: .confirmationAction) {
                 LibraryFilterMenu(viewState: viewState)
+                    .foregroundStyle(toolbarInk)
             }
 
             ToolbarItem(placement: .confirmationAction) {
@@ -116,6 +130,7 @@ struct ContentView: View {
                 } label: {
                     Label(String(localized: "Inspector"), systemImage: "info.circle")
                 }
+                .foregroundStyle(toolbarInk)
                 .help(String(localized: "Show or hide the inspector"))
             }
 
@@ -131,7 +146,7 @@ struct ContentView: View {
                     // the capsule, so the capsule draws the focus instead.
                     .overlay {
                         Capsule()
-                            .strokeBorder(Color.accentColor.opacity(searchFocused ? 0.8 : 0), lineWidth: 3)
+                            .strokeBorder((settings.previewTextColor ?? .accentColor).opacity(searchFocused ? 0.8 : 0), lineWidth: 3)
                             .animation(.easeOut(duration: 0.15), value: searchFocused)
                             .allowsHitTesting(false)
                     }
@@ -426,22 +441,22 @@ private struct PreviewColorsControl: View {
             .overlay {
                 HStack(spacing: 0) {
                     SpecimenColorPicker(color: $settings.previewBackgroundColor,
-                                        fallback: Color(nsColor: .windowBackgroundColor), title: String(localized: "Background Color")) {
+                                        fallback: Color(nsColor: .windowBackgroundColor), title: String(localized: "Background Color"),
+                                        counterpart: textSwatch) {
                         Color.clear.frame(width: 27, height: 36).contentShape(.rect)
                     }
                     SpecimenColorPicker(color: $settings.previewTextColor,
-                                        fallback: Color(nsColor: .labelColor), title: String(localized: "Text Color")) {
+                                        fallback: Color(nsColor: .labelColor), title: String(localized: "Text Color"),
+                                        counterpart: backgroundSwatch) {
                         Color.clear.frame(width: 27, height: 36).contentShape(.rect)
                     }
                 }
             }
             .contextMenu {
-                Button(String(localized: "System")) { settings.setPreviewColors(background: nil, text: nil) }
-                Button(String(localized: "Light")) { settings.setPreviewColors(background: .white, text: .black) }
-                Button(String(localized: "Dark")) {
-                    settings.setPreviewColors(
-                        background: Color(red: 0.11, green: 0.11, blue: 0.12), text: .white
-                    )
+                ForEach(PreviewColorPreset.allCases) { preset in
+                    // The dark pairs follow the light ones.
+                    if preset == .dark { Divider() }
+                    Button(preset.title) { settings.apply(preset) }
                 }
             }
     }
@@ -509,6 +524,16 @@ private struct Sidebar: View {
     @State private var isFoldersHeaderHovered = false
     @State private var isTagsHeaderHovered = false
 
+    /// The sidebar's labels and icons take the specimen text color. AppKit
+    /// lists reset an inherited foreground style, so rows set it themselves.
+    private var sidebarInk: Color {
+        settings.previewTextColor ?? Color(nsColor: .labelColor)
+    }
+
+    private var sidebarMutedInk: Color {
+        settings.previewTextColor?.opacity(0.6) ?? Color(nsColor: .secondaryLabelColor)
+    }
+
     /// Show only detected services that the user has left visible.
     private var providerSections: [LibrarySection] {
         catalog.availableProviders
@@ -540,7 +565,7 @@ private struct Sidebar: View {
                     }
                 } header: {
                     Text(String(localized: "Providers"))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .foregroundStyle(sidebarMutedInk)
                 }
             }
 
@@ -548,13 +573,13 @@ private struct Sidebar: View {
                 if foldersExpanded {
                     if catalog.folders.isEmpty {
                         SidebarLabel(title: String(localized: "Drop folders here"), systemImage: "plus")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(sidebarMutedInk)
                             .selectionDisabled()
                     } else {
                         OutlineGroup(catalog.folderTrees, children: \.children) { node in
                             Label {
                                 Text(verbatim: node.url.lastPathComponent)
-                                    .foregroundStyle(Color(nsColor: .labelColor))
+                                    .foregroundStyle(sidebarInk)
                             } icon: {
                                 FolderActivationControl(catalog: catalog, folder: node.url)
                             }
@@ -585,7 +610,7 @@ private struct Sidebar: View {
             } header: {
                 HStack(spacing: 8) {
                     Text(String(localized: "Folders"))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .foregroundStyle(sidebarMutedInk)
                     Spacer(minLength: 0)
                     headerControls {
                         Button {
@@ -624,7 +649,7 @@ private struct Sidebar: View {
                 } header: {
                     HStack(spacing: 8) {
                         Text(String(localized: "Tags"))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            .foregroundStyle(sidebarMutedInk)
                         Spacer(minLength: 0)
                         headerControls {
                             Button {
@@ -721,7 +746,7 @@ private struct Sidebar: View {
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
                 .controlSize(.small)
-                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                .foregroundStyle(sidebarMutedInk)
                 .frame(width: 20, height: 24)
                 .revealedOnHover(isMixedRowHovered)
         }
@@ -753,7 +778,7 @@ private struct Sidebar: View {
                 if viewState.librarySelection == .section(.system) {
                     Text("\(catalog.fontCount(for: .section(.system)))")
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(sidebarMutedInk)
                 }
             }
             .background(TableRowEmphasisConfigurator())
@@ -776,7 +801,7 @@ private struct Sidebar: View {
         }
         .buttonStyle(.borderless)
         .controlSize(.small)
-        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+        .foregroundStyle(sidebarMutedInk)
     }
 
     private func disclosureButton(
@@ -1114,6 +1139,9 @@ private struct FontLibraryView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             previewTextEditor
         }
+        // Labels, icons, and the editor follow the canvas: a light background
+        // gets light-appearance styles even while the app is dark, and back.
+        .specimenColorScheme(for: settings.previewBackgroundColor)
         .sheet(isPresented: $showsDuplicateCleanup) {
             DuplicateCleanupView(catalog: catalog, duplicates: cleanupDuplicates)
         }
@@ -1396,7 +1424,13 @@ private struct FontLibraryView: View {
     /// The default dark appearance gets a pure white veil; light appearance
     /// uses black so the selection remains visible on a white canvas.
     private var selectionTint: Color? {
-        settings.previewTextColor ?? (colorScheme == .dark ? .white : .black)
+        settings.previewTextColor ?? (canvasColorScheme == .dark ? .white : .black)
+    }
+
+    /// The appearance the specimen canvas reads as: the system's while it
+    /// follows the system, otherwise derived from the chosen background.
+    private var canvasColorScheme: ColorScheme {
+        settings.previewBackgroundColor?.specimenColorScheme ?? colorScheme
     }
 
 
@@ -1574,12 +1608,20 @@ private extension View {
     }
 }
 
-/// The tint of the list-row activation indicators. System green marks fonts
-/// that TypeCase manages, including the lock for sources it cannot change;
-/// an inactive style keeps a secondary-gray outline.
-private let activationTint = Color.green
+extension EnvironmentValues {
+    /// The tint of an active font's indicator: the complement of the canvas
+    /// color (see `Color.activationTint`), or system green on the default
+    /// canvas. An inactive one keeps a faint outline in the text color.
+    @Entry var activationTint: Color = .green
+}
+
+/// An inactive indicator's outline: the text color, faint.
+private func inactiveActivationInk(_ text: Color?) -> Color {
+    text?.opacity(0.4) ?? .secondary
+}
 
 private struct FontFamilyRow: View, Equatable {
+    @Environment(\.activationTint) private var activationTint
     let family: FontFamily
     let isExpanded: Bool
     let isUpdatingActivation: Bool
@@ -1767,7 +1809,7 @@ private struct FontFamilyRow: View, Equatable {
             .help(activationHelp)
             .frame(width: 16)
         } else {
-            ActivationLock(hint: family.source.managementHint)
+            ActivationLock(hint: family.source.managementHint, ink: previewTextColor)
         }
     }
 
@@ -1777,7 +1819,7 @@ private struct FontFamilyRow: View, Equatable {
     }
 
     private var activationColor: Color {
-        family.isEnabled ? activationTint : .secondary
+        family.isEnabled ? activationTint : inactiveActivationInk(previewTextColor)
     }
 
     private var activationHelp: String {
@@ -1816,6 +1858,7 @@ private struct StyleGroupVeil: Shape {
 /// family row's inset and selection veil, with its activation button or lock
 /// and style name above the specimen.
 private struct FontStyleRow: View, Equatable {
+    @Environment(\.activationTint) private var activationTint
     let family: FontFamily
     let face: FontFace
     let isUpdatingActivation: Bool
@@ -1859,14 +1902,14 @@ private struct FontStyleRow: View, Equatable {
                     Button(action: toggleEnabled) {
                         Image(systemName: face.isInstalled ? "circle.fill" : "circle")
                             .font(.callout)
-                            .foregroundStyle(face.isInstalled ? activationTint : Color.secondary)
+                            .foregroundStyle(face.isInstalled ? activationTint : inactiveActivationInk(previewTextColor))
                     }
                     .buttonStyle(.borderless)
                     .disabled(isUpdatingActivation)
                     .help(face.isInstalled ? String(localized: "Deactivate") : String(localized: "Activate"))
                     .frame(width: 16)
                 } else {
-                    ActivationLock(hint: lockHint)
+                    ActivationLock(hint: lockHint, ink: previewTextColor)
                 }
                 Text(face.styleName)
                     .font(.callout)
@@ -2008,11 +2051,14 @@ struct TableRowEmphasisConfigurator: NSViewRepresentable {
 /// family row and its expanded style rows.
 private struct ActivationLock: View {
     let hint: String
+    let ink: Color?
 
     var body: some View {
+        // The lock only says the row cannot be toggled here, so it stays
+        // quiet in the text color instead of taking the active tint.
         Image(systemName: "lock.fill")
             .font(.callout)
-            .foregroundStyle(activationTint)
+            .foregroundStyle((ink ?? .primary).opacity(0.45))
             .help(hint)
             .frame(width: 16)
     }
@@ -2711,6 +2757,7 @@ private struct ComparisonView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) { header }
+        .specimenColorScheme(for: settings.previewBackgroundColor)
         .background(pageColor)
         .frame(minWidth: 780, idealWidth: 880, minHeight: 480, idealHeight: 640)
     }
@@ -3119,6 +3166,7 @@ private struct WindowAccessor: NSViewRepresentable {
 /// Sidebar rows keep their icons neutral; the accent color stays reserved for
 /// selection and activation states.
 private struct SidebarLabel: View {
+    @Environment(AppSettings.self) private var settings
     let title: String
     let icon: SourceIcon
 
@@ -3135,10 +3183,10 @@ private struct SidebarLabel: View {
     var body: some View {
         Label {
             Text(title)
-                .foregroundStyle(Color(nsColor: .labelColor))
+                .foregroundStyle(settings.previewTextColor ?? Color(nsColor: .labelColor))
         } icon: {
             SidebarIcon(icon: icon)
-                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                .foregroundStyle(settings.previewTextColor?.opacity(0.6) ?? Color(nsColor: .secondaryLabelColor))
         }
         // Sidebar and OutlineGroup can otherwise reduce nested rows to the
         // smaller hierarchical style. Pin every navigation label to the same
@@ -3368,6 +3416,7 @@ private struct PreviewTextEditor: View {
 
 /// A three-state control toggles every file in the folder with one click.
 private struct FolderActivationControl: View {
+    @Environment(\.activationTint) private var activationTint
     @Bindable var catalog: FontCatalog
     let folder: URL
     @Environment(\.undoManager) private var undoManager
