@@ -915,6 +915,7 @@ private struct FontLibraryView: View {
     @State private var styleListFamilyIDs: Set<FontFamily.ID> = []
     @State private var cleanupDuplicates: [FontDuplicate] = []
     @State private var showsDuplicateCleanup = false
+    @State private var adobeExportPair: FontPair?
     @State private var quickLook = QuickLookController()
 
     private var filterRequest: LibraryFilterRequest {
@@ -1273,6 +1274,11 @@ private struct FontLibraryView: View {
             // does not outline the row.
             .contextMenu(forSelectionType: FontFamily.ID.self) { ids in
                 let targets = pairs.filter { ids.contains($0.selectionID) }
+                Button(String(localized: "Export for Adobe…")) {
+                    adobeExportPair = targets.first
+                }
+                .disabled(targets.count != 1)
+                Divider()
                 Button(targets.count > 1 ? String(localized: "Delete \(targets.count) Pairs") : String(localized: "Delete"), role: .destructive) {
                     targets.forEach(deleteMixedPair)
                 }
@@ -1281,6 +1287,9 @@ private struct FontLibraryView: View {
             .scrollContentBackground(.hidden)
             .listStyle(.inset)
             .environment(\.controlActiveState, .key)
+            .sheet(item: $adobeExportPair) { pair in
+                AdobeCompositeExportView(pair: pair, catalog: catalog)
+            }
         }
     }
 
@@ -2419,6 +2428,8 @@ private struct FontInspector: View {
                 }
 
                 Divider()
+
+                AdobeCompositeExportButton(pair: pair, catalog: catalog)
 
                 Button(String(localized: "Delete Pair"), role: .destructive) {
                     catalog.removeMixedPair(pair)

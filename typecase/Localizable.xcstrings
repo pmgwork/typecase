@@ -11678,6 +11678,584 @@
           }
         }
       }
+    },
+    "A composite font with this name already exists. Export again with a different name.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A composite font with this name already exists. Export again with a different name."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同名の合成フォントがすでにあります。別の名前で書き出してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已存在同名复合字体。请使用其他名称重新导出。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已存在同名複合字體。請使用其他名稱重新輸出。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "같은 이름의 합성 글꼴이 이미 있습니다. 다른 이름으로 다시 내보내세요."
+          }
+        }
+      }
+    },
+    "Activate these fonts in Adobe before registering the composite font:": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activate these fonts in Adobe before registering the composite font:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "合成フォントの登録前に、次のフォントをAdobeで有効にしてください："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "注册复合字体前，请在 Adobe 中激活以下字体："
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "註冊複合字體前，請在 Adobe 中啟用下列字體："
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "합성 글꼴을 등록하기 전에 다음 글꼴을 Adobe에서 활성화하세요:"
+          }
+        }
+      }
+    },
+    "Adobe composite font export requires static fonts. Choose a static face instead of a variable font.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe composite font export requires static fonts. Choose a static face instead of a variable font."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe向けの合成フォントには静的フォントを使用してください。バリアブルフォントを含む組み合わせは書き出せません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe 复合字体导出需要静态字体。请选择静态字体，而非可变字体。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe 複合字體輸出需要靜態字體。請選擇靜態字體，而非可變字體。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe 합성 글꼴을 내보내려면 정적 글꼴이 필요합니다. 가변 글꼴 대신 정적 글꼴을 선택하세요."
+          }
+        }
+      }
+    },
+    "Application": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Application"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アプリケーション"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用程序"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "應用程式"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "응용 프로그램"
+          }
+        }
+      }
+    },
+    "Composite Font Name": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Composite Font Name"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "合成フォント名"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复合字体名称"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複合字體名稱"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "합성 글꼴 이름"
+          }
+        }
+      }
+    },
+    "Export Composite Font": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export Composite Font"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "合成フォントを書き出す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出复合字体"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輸出複合字體"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "합성 글꼴 내보내기"
+          }
+        }
+      }
+    },
+    "Export Failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export Failed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書き出しに失敗しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出失败"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輸出失敗"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "내보내기 실패"
+          }
+        }
+      }
+    },
+    "Export Script…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export Script…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登録用スクリプトを書き出す…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出注册脚本…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輸出註冊指令碼…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "등록 스크립트 내보내기…"
+          }
+        }
+      }
+    },
+    "Export for Adobe…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export for Adobe…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe向けに書き出す…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出到 Adobe…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輸出至 Adobe…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe용으로 내보내기…"
+          }
+        }
+      }
+    },
+    "Exports the font assignments. Tracking, kerning, tsume, Japanese–Latin spacing, and OpenType settings must be set in Adobe. Activate the component fonts in Adobe before running the script.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exports the font assignments. Tracking, kerning, tsume, Japanese–Latin spacing, and OpenType settings must be set in Adobe. Activate the component fonts in Adobe before running the script."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フォントの割り当てを書き出します。トラッキング・カーニング・文字ツメ・和欧間のアキ・OpenType機能はAdobe側で設定してください。スクリプトの実行前に、使用するフォントをAdobeで有効にしてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出字体分配。字距、字偶距、日文挤压、日文与西文间距和 OpenType 设置须在 Adobe 中设置。运行脚本前，请在 Adobe 中激活所用字体。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "輸出字體配置。字距、字偶距、日文擠壓、日文與西文間距及 OpenType 設定須在 Adobe 中設定。執行指令碼前，請在 Adobe 中啟用所用字體。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "글꼴 할당을 내보냅니다. 자간, 커닝, 문자 간격 압축, 일본어와 라틴 문자 간격, OpenType 설정은 Adobe에서 지정하세요. 스크립트 실행 전에 사용된 글꼴을 Adobe에서 활성화하세요."
+          }
+        }
+      }
+    },
+    "In Illustrator, choose File > Scripts > Other Script and run the exported JSX file. Restart Illustrator to use the composite font from the font menu.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Illustrator, choose File > Scripts > Other Script and run the exported JSX file. Restart Illustrator to use the composite font from the font menu."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Illustratorで「ファイル > スクリプト > その他のスクリプト」から、書き出したJSXファイルを実行してください。Illustratorを再起動すると、フォントメニューから合成フォントを選べます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Illustrator 中，选择“文件 > 脚本 > 其他脚本”并运行导出的 JSX 文件。重新启动 Illustrator 后，即可从字体菜单选择复合字体。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Illustrator 中，選擇「檔案 > 指令碼 > 其他指令碼」並執行輸出的 JSX 檔案。重新啟動 Illustrator 後，即可從字體選單選擇複合字體。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Illustrator에서 파일 > 스크립트 > 기타 스크립트를 선택하고 내보낸 JSX 파일을 실행하세요. Illustrator를 다시 시작하면 글꼴 메뉴에서 합성 글꼴을 선택할 수 있습니다."
+          }
+        }
+      }
+    },
+    "In InDesign, open Window > Utilities > Scripts, reveal the User folder, and place the exported JSX file there. Double-click the script to register the font for new documents.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In InDesign, open Window > Utilities > Scripts, reveal the User folder, and place the exported JSX file there. Double-click the script to register the font for new documents."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "InDesignで「ウィンドウ > ユーティリティ > スクリプト」を開き、「ユーザー」フォルダをFinderで表示して、書き出したJSXファイルを入れてください。スクリプトをダブルクリックすると、新規ドキュメントで使う合成フォントを登録できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 InDesign 中打开“窗口 > 实用程序 > 脚本”，显示“用户”文件夹，并放入导出的 JSX 文件。双击脚本即可注册供新文档使用的字体。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 InDesign 中開啟「視窗 > 公用程式 > 指令碼」，顯示「使用者」資料夾，並放入輸出的 JSX 檔案。按兩下指令碼即可註冊供新文件使用的字體。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "InDesign에서 창 > 유틸리티 > 스크립트를 열고 사용자 폴더를 표시한 후 내보낸 JSX 파일을 넣으세요. 스크립트를 두 번 클릭하면 새 문서에서 사용할 글꼴이 등록됩니다."
+          }
+        }
+      }
+    },
+    "The composite font contains a font name Adobe cannot export.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The composite font contains a font name Adobe cannot export."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe向けに書き出せないフォント名が含まれています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复合字体包含无法导出到 Adobe 的字体名称。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複合字體包含無法輸出至 Adobe 的字體名稱。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe용으로 내보낼 수 없는 글꼴 이름이 포함되어 있습니다."
+          }
+        }
+      }
+    },
+    "The composite font could not be registered:": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The composite font could not be registered:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "合成フォントを登録できませんでした："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法注册复合字体："
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法註冊複合字體："
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "합성 글꼴을 등록할 수 없습니다:"
+          }
+        }
+      }
+    },
+    "The composite font is registered in InDesign. You can select it from the font menu in a new document.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The composite font is registered in InDesign. You can select it from the font menu in a new document."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "InDesignに合成フォントを登録しました。新規ドキュメントのフォントメニューから選べます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复合字体已注册到 InDesign。您可以在新文档的字体菜单中选择。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複合字體已註冊至 InDesign。您可以在新文件的字體選單中選擇。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "InDesign에 합성 글꼴이 등록되었습니다. 새 문서의 글꼴 메뉴에서 선택할 수 있습니다."
+          }
+        }
+      }
+    },
+    "The composite font is registered. Restart Illustrator to select it from the font menu.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The composite font is registered. Restart Illustrator to select it from the font menu."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "合成フォントを登録しました。Illustratorを再起動すると、フォントメニューから選べます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复合字体已注册。重新启动 Illustrator 后即可从字体菜单选择。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複合字體已註冊。重新啟動 Illustrator 後即可從字體選單選擇。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "합성 글꼴이 등록되었습니다. Illustrator를 다시 시작하면 글꼴 메뉴에서 선택할 수 있습니다."
+          }
+        }
+      }
+    },
+    "Use 1–29 English letters, digits, or hyphens for the Adobe font name.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use 1–29 English letters, digits, or hyphens for the Adobe font name."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobeでのフォント名は、半角英数字とハイフンで1〜29文字にしてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe 字体名称须为 1–29 个英文字母、数字或连字符。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe 字體名稱須為 1–29 個英文字母、數字或連字號。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adobe 글꼴 이름은 영문자, 숫자, 하이픈을 사용하여 1~29자로 입력하세요."
+          }
+        }
+      }
     }
   },
   "version": "1.0"
