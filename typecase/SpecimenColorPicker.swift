@@ -21,7 +21,7 @@ struct SpecimenColorPicker<Label: View>: View {
 }
 
 private struct SpecimenColorPopover: View {
-    @EnvironmentObject private var settings: AppSettings
+    @Environment(AppSettings.self) private var settings
     @Binding var color: Color?
     let fallback: Color
     let title: String

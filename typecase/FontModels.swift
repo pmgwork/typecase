@@ -259,7 +259,7 @@ nonisolated struct LibrarySection: Hashable, Identifiable, Sendable {
     }
 }
 
-enum SystemFontScope: String, CaseIterable, Hashable {
+nonisolated enum SystemFontScope: String, CaseIterable, Hashable, Sendable {
     case user
     case allUsers
     case system
@@ -292,7 +292,7 @@ enum SystemFontScope: String, CaseIterable, Hashable {
     }
 }
 
-enum LibrarySelection: Hashable {
+nonisolated enum LibrarySelection: Hashable, Sendable {
     case section(LibrarySection)
     case systemScope(SystemFontScope)
     case folder(URL)
@@ -308,7 +308,7 @@ enum LibrarySelection: Hashable {
     }
 }
 
-enum ActivationFilter: String, CaseIterable, Identifiable {
+nonisolated enum ActivationFilter: String, CaseIterable, Identifiable, Sendable {
     case all
     case enabled
     case disabled

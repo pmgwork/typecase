@@ -2,10 +2,10 @@ import AppKit
 import SwiftUI
 
 struct ContentView: View {
-    @EnvironmentObject private var catalog: FontCatalog
-    @EnvironmentObject private var settings: AppSettings
+    @Environment(FontCatalog.self) private var catalog
+    @Environment(AppSettings.self) private var settings
     @EnvironmentObject private var mixedPairDraft: MixedPairDraft
-    @StateObject private var viewState = LibraryViewState()
+    @State private var viewState = LibraryViewState()
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var inspectorVisible = true
     @State private var comparisonVisible = false
@@ -28,6 +28,7 @@ struct ContentView: View {
     }
 
     var body: some View {
+        @Bindable var settings = settings
         NavigationSplitView(columnVisibility: $columnVisibility) {
             Sidebar(catalog: catalog, viewState: viewState)
                 .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 260)
@@ -396,7 +397,7 @@ private struct PointSizeField: NSViewRepresentable {
 /// The copy actions shared by the font row's context menu and the inspector:
 /// the names a designer needs when using the font somewhere else.
 private struct FontNameCopyItems: View {
-    @EnvironmentObject private var catalog: FontCatalog
+    @Environment(FontCatalog.self) private var catalog
     let family: FontFamily
 
     var body: some View {
@@ -418,8 +419,9 @@ private struct FontNameCopyItems: View {
 /// The specimen colors in the toolbar: the left half of the swatch is the
 /// background, the right half the text color. Each half opens a color popover.
 private struct PreviewColorsControl: View {
-    @EnvironmentObject private var settings: AppSettings
+    @Environment(AppSettings.self) private var settings
     var body: some View {
+        @Bindable var settings = settings
         swatch
             .overlay {
                 HStack(spacing: 0) {
@@ -491,9 +493,9 @@ private extension View {
 }
 
 private struct Sidebar: View {
-    @ObservedObject var catalog: FontCatalog
-    @ObservedObject var viewState: LibraryViewState
-    @EnvironmentObject private var settings: AppSettings
+    @Bindable var catalog: FontCatalog
+    @Bindable var viewState: LibraryViewState
+    @Environment(AppSettings.self) private var settings
     @AppStorage("systemScopesExpanded") private var systemScopesExpanded = true
     @AppStorage("foldersExpanded") private var foldersExpanded = true
     @AppStorage("tagsExpanded") private var tagsExpanded = true
@@ -863,13 +865,48 @@ private struct Sidebar: View {
     }
 }
 
+/// A slow request reveals its spinner only after a short delay. The cover
+/// paints immediately for navigation while the previous native list survives
+/// long enough for the sidebar's selected row to reach the display.
+private struct LibraryLoadingOverlay: View {
+    let request: LibraryFilterRequest
+    let background: Color
+    let coversContent: Bool
+    @State private var showsIndicator = false
+
+    var body: some View {
+        ZStack {
+            if coversContent { background }
+            if showsIndicator {
+                VStack(spacing: 12) {
+                    ProgressView().controlSize(.small)
+                    Text(String(localized: "Loading fonts…"))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(24)
+                .background(background)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: request) {
+            showsIndicator = false
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            guard !Task.isCancelled else { return }
+            showsIndicator = true
+        }
+    }
+}
+
 private struct FontLibraryView: View {
-    @ObservedObject var catalog: FontCatalog
-    @ObservedObject var viewState: LibraryViewState
-    @EnvironmentObject private var settings: AppSettings
+    @Bindable var catalog: FontCatalog
+    @Bindable var viewState: LibraryViewState
+    @Environment(AppSettings.self) private var settings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.undoManager) private var environmentUndoManager
     @FocusState private var listFocused: Bool
+    /// The destination whose list has finished its fade-in.
+    @State private var revealedSelection: LibrarySelection?
     /// Families whose styles are shown. Several can stay open at once so
     /// styles of different families can be selected together.
     @State private var expandedFamilyIDs: Set<FontFamily.ID> = []
@@ -880,12 +917,15 @@ private struct FontLibraryView: View {
     @State private var showsDuplicateCleanup = false
     @State private var quickLook = QuickLookController()
 
+    private var filterRequest: LibraryFilterRequest {
+        viewState.filterRequest(catalog: catalog, favoritesFirst: settings.favoritesFirst,
+                                activatedFirst: settings.activatedFirst)
+    }
+
     private var visibleIDs: [FontFamily.ID] {
-        if isMixedSection { return filteredMixedPairs.map(\.selectionID) }
-        let output = viewState.filter(catalog: catalog, favoritesFirst: settings.favoritesFirst, activatedFirst: settings.activatedFirst)
-        return output.families.flatMap { family in
-            [family.id] + styleRows(of: family).map { StyleSelectionID.make(familyID: family.id, face: $0) }
-        }
+        guard let output = viewState.presentedOutput else { return [] }
+        if isMixedSection { return output.ids }
+        return viewState.rows(for: output, expanded: expandedFamilyIDs, styles: styleListFamilyIDs).ids
     }
 
     /// A family's own row; when expanded as a style list, its styles follow
@@ -928,43 +968,28 @@ private struct FontLibraryView: View {
             }
         )
             .equatable()
-            .tag(family.id)
-            // A family and its styles read as one group.
-            .listRowSeparator(styleRows(of: family).isEmpty ? .automatic : .hidden, edges: .bottom)
-            // No row inset between a family and its styles, so
-            // the group's veil runs without gaps.
-            .listRowInsets(.bottom, styleRows(of: family).isEmpty ? nil : 0)
     }
 
     /// The selectable style rows of an expanded family, below its own row.
-    @ViewBuilder
-    private func styleRowViews(of family: FontFamily) -> some View {
-        let faces = styleRows(of: family)
-        ForEach(faces) { face in
-            let id = StyleSelectionID.make(familyID: family.id, face: face)
-            let isLast = face.id == faces.last?.id
-            FontStyleRow(
-                family: family,
-                face: face,
-                isUpdatingActivation: catalog.isUpdatingActivation,
-                previewText: settings.effectivePreviewText(for: family, entered: viewState.previewText),
-                previewSize: settings.previewSize,
-                previewTextColor: settings.previewTextColor,
-                isSelected: viewState.selection.contains(id),
-                isFamilySelected: viewState.selection.contains(family.id),
-                isLast: isLast,
-                selectionTint: selectionTint,
-                groupVeilColor: groupVeilColor,
-                variations: settings.variationValues(for: face),
-                toggleExpanded: { toggleExpanded(family) },
-                toggleEnabled: { setEnabled(!face.isInstalled, faces: [face], in: family) }
-            )
-            .equatable()
-            .tag(id)
-            .listRowSeparator(.hidden, edges: .top)
-            .listRowSeparator(isLast ? .automatic : .hidden, edges: .bottom)
-            .listRowInsets(isLast ? .top : .vertical, 0)
-        }
+    private func styleRowView(family: FontFamily, face: FontFace, isLast: Bool) -> some View {
+        let id = StyleSelectionID.make(familyID: family.id, face: face)
+        return FontStyleRow(
+            family: family,
+            face: face,
+            isUpdatingActivation: catalog.isUpdatingActivation,
+            previewText: settings.effectivePreviewText(for: family, entered: viewState.previewText),
+            previewSize: settings.previewSize,
+            previewTextColor: settings.previewTextColor,
+            isSelected: viewState.selection.contains(id),
+            isFamilySelected: viewState.selection.contains(family.id),
+            isLast: isLast,
+            selectionTint: selectionTint,
+            groupVeilColor: groupVeilColor,
+            variations: settings.variationValues(for: face),
+            toggleExpanded: { toggleExpanded(family) },
+            toggleEnabled: { setEnabled(!face.isInstalled, faces: [face], in: family) }
+        )
+        .equatable()
     }
 
     /// The style rows a family shows below its own row: none while collapsed
@@ -973,20 +998,42 @@ private struct FontLibraryView: View {
         expandedFamilyIDs.contains(family.id) && styleListFamilyIDs.contains(family.id) ? family.faces : []
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            let output = viewState.filter(catalog: catalog, favoritesFirst: settings.favoritesFirst, activatedFirst: settings.activatedFirst)
+    private func continuesStyleGroup(_ row: FontLibraryRow) -> Bool {
+        switch row {
+        case .family(let family): !styleRows(of: family).isEmpty
+        case .style(_, _, let isLast): !isLast
+        }
+    }
+
+    @ViewBuilder
+    private var presentedContent: some View {
+        if let output = viewState.presentedOutput {
             if isMixedSection {
-                mixedPairsContent
+                mixedPairsContent(pairs: output.mixedPairs)
             } else if output.families.isEmpty {
                 emptyState(output: output)
             } else {
                 List(selection: familySelection) {
-                    ForEach(output.families) { family in
-                        familyRowView(family, among: output.families)
-                        styleRowViews(of: family)
+                    ForEach(viewState.rows(for: output, expanded: expandedFamilyIDs, styles: styleListFamilyIDs).entries) { row in
+                        FontLibraryRowContent(
+                            row: row,
+                            familyContent: { familyRowView($0, among: output.families) },
+                            styleContent: { styleRowView(family: $0, face: $1, isLast: $2) }
+                        )
+                        .frame(height: FontLibraryRowLayout.height(
+                            for: row, previewSize: settings.previewSize,
+                            expanded: expandedFamilyIDs, styles: styleListFamilyIDs
+                        ), alignment: .topLeading)
+                        .tag(row.id)
+                        .listRowSeparator(row.isStyle ? .hidden : .automatic, edges: .top)
+                        .listRowSeparator(continuesStyleGroup(row) ? .hidden : .automatic, edges: .bottom)
+                        .listRowInsets(.top, row.isStyle ? 0 : nil)
+                        .listRowInsets(.bottom, continuesStyleGroup(row) ? 0 : nil)
                     }
                 }
+                // A destination change replaces the dataset, rather than
+                // inserting hundreds of rows into the previous native list.
+                .id(viewState.presentedRequest?.selection)
                 .contextMenu(forSelectionType: FontFamily.ID.self) { ids in
                     fontContextMenu(for: ids, among: output.families)
                 }
@@ -1012,6 +1059,53 @@ private struct FontLibraryView: View {
                     listFocused = true
                 })
             }
+        } else {
+            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    var body: some View {
+        let request = filterRequest
+        let pending = viewState.presentedRequest != request
+        let presentedSelection = viewState.presentedRequest?.selection
+        let hidesContent = (pending && presentedSelection != request.selection)
+            || revealedSelection != presentedSelection
+        ZStack {
+            presentedContent
+                // Keep row replacement outside the animation transaction;
+                // the reveal below animates only the container's opacity.
+                .transaction { $0.animation = nil }
+                .opacity(hidesContent ? 0 : 1)
+                .disabled(pending)
+                .accessibilityHidden(pending)
+            if pending && (viewState.presentedRequest?.selection != request.selection
+                           || !viewState.hasPreparedResult(for: request)) {
+                LibraryLoadingOverlay(
+                    request: request, background: canvasColor,
+                    coversContent: viewState.presentedRequest?.selection != request.selection
+                )
+                .id(request)
+                .transition(.identity)
+                .allowsHitTesting(false)
+            }
+        }
+        // A new destination's list is built while still transparent. Building
+        // the native list blocks the main thread, so a fade started in that
+        // same update would finish before its first frame is drawn. Wait a
+        // frame after the list is installed, then fade it in.
+        .task(id: presentedSelection) {
+            guard revealedSelection != presentedSelection else { return }
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+            if reduceMotion {
+                revealedSelection = presentedSelection
+            } else {
+                withAnimation(.easeOut(duration: 0.1)) { revealedSelection = presentedSelection }
+            }
+        }
+        .task(id: request) {
+            await viewState.prepare(request) {
+                catalog.libraryFilterSnapshot(coverageMatches: viewState.coverageFilter(catalog: catalog))
+            }
         }
         // The preview-text editor stays pinned below the font list area, in
         // every state of the list, so text can always be edited or cleared
@@ -1031,7 +1125,12 @@ private struct FontLibraryView: View {
             viewState.updateCoverage(catalog: catalog)
         }
         .onAppear { reconcileSelection() }
-        .onDisappear { quickLook.close() }
+        .onDisappear {
+            quickLook.close()
+            viewState.cancelCoverage()
+            viewState.cancelPreparation()
+        }
+        .onChange(of: viewState.presentedRequest) { _, _ in reconcileSelection() }
         .onChange(of: visibleIDs) { _, ids in
             reconcileSelection(with: ids)
         }
@@ -1047,10 +1146,11 @@ private struct FontLibraryView: View {
     /// The Mixed Fonts destination lists saved Japanese + Latin combinations
     /// instead of the library's families.
     private var isMixedSection: Bool {
-        viewState.librarySelection == .section(.mixed)
+        viewState.presentedRequest?.selection == .section(.mixed)
     }
 
     private func reconcileSelection(with ids: [FontFamily.ID]? = nil) {
+        guard viewState.presentedRequest == filterRequest else { return }
         guard !catalog.isLoading || !catalog.families.isEmpty else { return }
         viewState.reconcileVisibleSelection(with: ids ?? visibleIDs)
     }
@@ -1158,8 +1258,7 @@ private struct FontLibraryView: View {
     // MARK: - Mixed pairs
 
     @ViewBuilder
-    private var mixedPairsContent: some View {
-        let pairs = filteredMixedPairs
+    private func mixedPairsContent(pairs: [FontPair]) -> some View {
         if pairs.isEmpty {
             mixedEmptyState
         } else {
@@ -1223,22 +1322,6 @@ private struct FontLibraryView: View {
 
     /// The saved pairs, ordered by name and narrowed by the search text, which
     /// also matches the two font names.
-    private var filteredMixedPairs: [FontPair] {
-        let query = viewState.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return catalog.mixedPairs
-            .filter { pair in
-                guard !query.isEmpty else { return true }
-                return name(for: pair).localizedCaseInsensitiveContains(query)
-                    || japaneseName(for: pair).localizedCaseInsensitiveContains(query)
-                    || latinName(for: pair).localizedCaseInsensitiveContains(query)
-            }
-            .sorted { name(for: $0).localizedStandardCompare(name(for: $1)) == .orderedAscending }
-    }
-
-    private func name(for pair: FontPair) -> String {
-        FontPair.defaultName(japanese: japaneseName(for: pair), latin: latinName(for: pair))
-    }
-
     @ViewBuilder
     private var mixedEmptyState: some View {
         if catalog.mixedPairs.isEmpty {
@@ -1569,7 +1652,10 @@ private struct FontFamilyRow: View, Equatable {
             if isExpanded {
                 switch expandedContent {
                 case .unknown:
-                    collapsedSpecimen
+                    // A recreated list can already have its saved style rows.
+                    // Keep their family heading compact while restoring the
+                    // classification, rather than drawing a second specimen.
+                    if !leadsStyleRows { collapsedSpecimen }
                 case .styles:
                     // The styles follow as their own selectable list rows.
                     EmptyView()
@@ -2136,9 +2222,9 @@ private struct AxisValueField: View {
 }
 
 private struct FontInspector: View {
-    @ObservedObject var catalog: FontCatalog
-    @ObservedObject var viewState: LibraryViewState
-    @EnvironmentObject private var settings: AppSettings
+    @Bindable var catalog: FontCatalog
+    @Bindable var viewState: LibraryViewState
+    @Environment(AppSettings.self) private var settings
     @Binding var comparisonVisible: Bool
     @State private var missingCharacters: [String] = []
     @State private var variableAxes: VariableAxesState?
@@ -2242,12 +2328,9 @@ private struct FontInspector: View {
 
                     Divider()
 
+                    // Where to manage an unmanaged font is shown on the
+                    // row's lock icon, so the inspector names the source only.
                     inspectorDetail(String(localized: "Source"), family.source.title)
-                    if !family.isManaged {
-                        Label(family.source.managementHint, systemImage: "lock")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
 
                     if let metadata {
                         metadataSection(metadata)
@@ -2536,7 +2619,7 @@ private struct InspectorHeaderIcon: View {
 
 /// A compact entry point to review duplicate files in the cleanup sheet.
 private struct DuplicateFilesSection: View {
-    @ObservedObject var catalog: FontCatalog
+    @Bindable var catalog: FontCatalog
     let duplicates: [FontDuplicate]
     @State private var showsCleanup = false
 
@@ -2560,7 +2643,7 @@ private struct DuplicateFilesSection: View {
 }
 
 private struct ComparisonView: View {
-    @EnvironmentObject private var settings: AppSettings
+    @Environment(AppSettings.self) private var settings
     @State private var items: [ComparisonItem]
     /// The comparison's own sample text and size: they start from the
     /// library's but never write back, so trying them here leaves the list as is.
@@ -2735,7 +2818,7 @@ private struct ComparisonItem: Identifiable {
 private struct ComparisonFontPicker: View {
     let excluded: Set<FontFamily.ID>
     let onAdd: (FontFamily) -> Void
-    @EnvironmentObject private var catalog: FontCatalog
+    @Environment(FontCatalog.self) private var catalog
     @State private var query = ""
     @State private var highlighted: FontFamily.ID?
     @FocusState private var searchFocused: Bool
@@ -2846,7 +2929,7 @@ private struct ComparisonRow: View {
     let inkColor: Color
     let onSelectFace: (FontFace) -> Void
     let onRemove: () -> Void
-    @EnvironmentObject private var settings: AppSettings
+    @Environment(AppSettings.self) private var settings
     @State private var hovering = false
 
     var body: some View {
@@ -2959,8 +3042,8 @@ private struct ComparisonStyleLabel: View {
 
 #Preview {
     ContentView()
-        .environmentObject(FontCatalog())
-        .environmentObject(AppSettings())
+        .environment(FontCatalog())
+        .environment(AppSettings())
         .environmentObject(MixedPairDraft())
 }
 
@@ -3067,7 +3150,7 @@ private struct PreviewPreset: Identifiable, Equatable {
 /// Persistent preview-text editor with quick presets, pinned below the font
 /// list: a text field with a compact preset menu and add button.
 private struct PreviewTextEditor: View {
-    @ObservedObject var viewState: LibraryViewState
+    @Bindable var viewState: LibraryViewState
     @State private var customPresets = PreviewTextEditor.loadCustomPresets()
     @State private var isAddingPreset = false
     @State private var newPresetName = ""
@@ -3274,7 +3357,7 @@ private struct PreviewTextEditor: View {
 
 /// A three-state control toggles every file in the folder with one click.
 private struct FolderActivationControl: View {
-    @ObservedObject var catalog: FontCatalog
+    @Bindable var catalog: FontCatalog
     let folder: URL
     @Environment(\.undoManager) private var undoManager
 
@@ -3308,7 +3391,7 @@ private struct FolderActivationControl: View {
 }
 
 private struct FolderActivationActions: View {
-    @ObservedObject var catalog: FontCatalog
+    @Bindable var catalog: FontCatalog
     let folder: URL
     @Environment(\.undoManager) private var undoManager
 

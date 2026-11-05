@@ -11,8 +11,8 @@ import SwiftUI
 @main
 struct typecaseApp: App {
     @StateObject private var updater = AppUpdater()
-    @StateObject private var catalog = FontCatalog()
-    @StateObject private var settings = AppSettings()
+    @State private var catalog = FontCatalog()
+    @State private var settings = AppSettings()
     @StateObject private var mixedPairDraft = MixedPairDraft()
 
     init() {
@@ -25,8 +25,8 @@ struct typecaseApp: App {
         // One library window: a second one adds nothing a font manager needs.
         Window("TypeCase", id: LibraryWindows.id) {
             ContentView()
-                .environmentObject(catalog)
-                .environmentObject(settings)
+                .environment(catalog)
+                .environment(settings)
                 .environmentObject(mixedPairDraft)
                 .task { catalog.start() }
         }
@@ -52,7 +52,7 @@ struct typecaseApp: App {
 
         Window(String(localized: "New Mixed Pair"), id: MixedPairWindow.id) {
             MixedPairEditorView(catalog: catalog)
-                .environmentObject(settings)
+                .environment(settings)
                 .environmentObject(mixedPairDraft)
         }
         .defaultSize(width: 980, height: 600)
@@ -68,8 +68,8 @@ struct typecaseApp: App {
 
         Settings {
             SettingsView()
-                .environmentObject(settings)
-                .environmentObject(catalog)
+                .environment(settings)
+                .environment(catalog)
                 .environmentObject(updater)
         }
     }

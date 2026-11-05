@@ -69,8 +69,8 @@ final class MixedPairDraft: ObservableObject {
 /// The mixed-pair window: one row per part of the mix on the left, the
 /// specimen those choices draw on the right, and the actions at the bottom.
 struct MixedPairEditorView: View {
-    @ObservedObject var catalog: FontCatalog
-    @EnvironmentObject private var settings: AppSettings
+    @Bindable var catalog: FontCatalog
+    @Environment(AppSettings.self) private var settings
     @EnvironmentObject private var draft: MixedPairDraft
     @Environment(\.dismiss) private var dismiss
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
@@ -730,7 +730,7 @@ private struct PresetComboBox: NSViewRepresentable {
 /// The Mixed Fonts list's add action: fills the draft with the fonts a new
 /// pair starts from and opens the mixed-pair window.
 struct NewMixedPairButton: View {
-    @ObservedObject var catalog: FontCatalog
+    @Bindable var catalog: FontCatalog
     @EnvironmentObject private var draft: MixedPairDraft
     @Environment(\.openWindow) private var openWindow
 

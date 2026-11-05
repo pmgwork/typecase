@@ -1,9 +1,9 @@
-import Combine
+import Observation
 import Foundation
 
 /// Identifies a character-coverage computation: the text to cover and the
 /// family list it was computed against.
-nonisolated struct PreviewCoverageRequest: Equatable, Sendable {
+nonisolated struct PreviewCoverageRequest: Hashable, Sendable {
     let text: String
     let familiesRevision: Int
 }
@@ -30,19 +30,40 @@ nonisolated enum LibrarySortOrder: String, CaseIterable, Identifiable, Sendable 
 /// Window state is separate from the shared catalog so a window can browse with
 /// its own filters, and so preview changes do not invalidate catalog observers.
 @MainActor
-final class LibraryViewState: ObservableObject {
-    @Published var selection: Set<FontFamily.ID> = []
-    @Published var searchText = ""
-    @Published var librarySelection: LibrarySelection = .section(.all)
-    @Published var category: FontCategory?
-    @Published var activationFilter: ActivationFilter = .all
-    @Published var sortOrder: LibrarySortOrder = .name
-    @Published var previewText = ""
-    @Published private(set) var coverageRevision = 0
+@Observable
+final class LibraryViewState {
+    var selection: Set<FontFamily.ID> = []
+    var searchText = ""
+    var librarySelection: LibrarySelection = .section(.all)
+    var category: FontCategory?
+    var activationFilter: ActivationFilter = .all
+    var sortOrder: LibrarySortOrder = .name
+    var previewText = ""
+    private(set) var coverageRevision = 0
 
-    private var cachedOutput: (key: FilterKey, output: FilterOutput)?
-    private var appliedCoverage: AppliedCoverage?
-    private var coverageTask: Task<Void, Never>?
+    private(set) var presentedRequest: LibraryFilterRequest?
+    private(set) var presentedOutput: FilterOutput?
+    @ObservationIgnored private var preparationSequence: UInt64 = 0
+    @ObservationIgnored private var preparedResults = BoundedCache<LibraryFilterRequest, FilterOutput>(countLimit: 8, costLimit: 50_000)
+    @ObservationIgnored private let compute: @Sendable (LibraryFilterSnapshot, LibraryFilterRequest) async throws -> LibraryFilterMatches
+
+    init(compute: @escaping @Sendable (LibraryFilterSnapshot, LibraryFilterRequest) async throws -> LibraryFilterMatches = LibraryFilterSnapshot.compute) {
+        self.compute = compute
+    }
+
+    @ObservationIgnored private var appliedCoverage: AppliedCoverage?
+    @ObservationIgnored private var coverageTask: Task<Void, Never>?
+
+    @ObservationIgnored private var coverageResults = BoundedCache<PreviewCoverageRequest, Set<FontFamily.ID>>(countLimit: 8, costLimit: 50_000)
+
+    @ObservationIgnored private var filterRevision: UInt64 = 0
+    @ObservationIgnored private var cachedRows: (key: RowKey, output: FontLibraryRows)?
+
+    private struct RowKey: Equatable {
+        let revision: UInt64
+        let expanded: Set<FontFamily.ID>
+        let styles: Set<FontFamily.ID>
+    }
 
     private struct AppliedCoverage {
         let text: String
@@ -50,122 +71,79 @@ final class LibraryViewState: ObservableObject {
         let matches: Set<FontFamily.ID>
     }
 
-    private struct FilterKey: Equatable {
-        let query: String
-        let librarySelection: LibrarySelection
-        let category: FontCategory?
-        let activationFilter: ActivationFilter
-        let sortOrder: LibrarySortOrder
-        let favoritesFirst: Bool
-        let activatedFirst: Bool
-        let catalogRevision: Int
-        let coverageRevision: Int
+    typealias FilterOutput = LibraryFilterOutput
+
+    func filterRequest(catalog: FontCatalog, favoritesFirst: Bool, activatedFirst: Bool) -> LibraryFilterRequest {
+        LibraryFilterRequest(
+            query: searchText.trimmingCharacters(in: .whitespacesAndNewlines),
+            selection: librarySelection, category: category, activationFilter: activationFilter,
+            sortOrder: sortOrder, favoritesFirst: favoritesFirst, activatedFirst: activatedFirst,
+            catalogRevision: catalog.dataRevision, coverageRevision: coverageRevision,
+            coverageText: previewCoverageText
+        )
     }
 
-    struct FilterOutput {
-        let families: [FontFamily]
-        let ids: [FontFamily.ID]
-        let sectionIsEmpty: Bool
+    func hasPreparedResult(for request: LibraryFilterRequest) -> Bool {
+        presentedRequest == request || preparedResults.value(forKey: request) != nil
     }
 
-    func filter(catalog: FontCatalog, favoritesFirst: Bool, activatedFirst: Bool) -> FilterOutput {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = FilterKey(
-            query: query,
-            librarySelection: librarySelection,
-            category: category,
-            activationFilter: activationFilter,
-            sortOrder: sortOrder,
-            favoritesFirst: favoritesFirst,
-            activatedFirst: activatedFirst,
-            catalogRevision: catalog.dataRevision,
-            coverageRevision: coverageRevision
-        )
-        if let cachedOutput, cachedOutput.key == key {
-            return cachedOutput.output
-        }
+    func coverageFilter(catalog: FontCatalog) -> Set<FontFamily.ID>? {
+        guard !previewCoverageText.isEmpty, let appliedCoverage,
+              appliedCoverage.text == previewCoverageText,
+              appliedCoverage.familiesRevision == catalog.familiesRevision else { return nil }
+        return appliedCoverage.matches
+    }
 
-        // Coverage stays inactive until a result for the current text and family
-        // list is available, so the list never flickers empty while checking.
-        let coverageFilter: Set<FontFamily.ID>? = {
-            guard !previewCoverageText.isEmpty,
-                  let applied = appliedCoverage,
-                  applied.text == previewCoverageText,
-                  applied.familiesRevision == catalog.familiesRevision else { return nil }
-            return applied.matches
-        }()
-
-        let selectedFolder: URL? = {
-            if case .folder(let folder) = librarySelection { return folder.standardizedFileURL }
-            return nil
-        }()
-        let selectedTagIDs: Set<FontFamily.ID>? = {
-            if case .tag(let tag) = librarySelection {
-                return catalog.taggedFamilyIDs[tag.lowercased()] ?? []
+    /// The first turn only paints the sidebar/loading cover. Even cached
+    /// results are installed on the next frame so native list creation cannot
+    /// delay that feedback. No artificial minimum loading duration is imposed.
+    func prepare(_ request: LibraryFilterRequest, snapshot: () -> LibraryFilterSnapshot) async {
+        guard !Task.isCancelled else { return }
+        preparationSequence &+= 1
+        let sequence = preparationSequence
+        guard presentedRequest != request else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(16))
+            try Task.checkCancellation()
+            guard sequence == preparationSequence else { return }
+            if let cached = preparedResults.value(forKey: request) {
+                presentedOutput = cached
+                presentedRequest = request
+                return
             }
-            return nil
-        }()
-
-        var matches: [FontFamily] = []
-        var sectionMatches = 0
-        for family in catalog.families {
-            guard matchesSection(family, catalog: catalog, folder: selectedFolder, tagIDs: selectedTagIDs) else { continue }
-            sectionMatches += 1
-            if let coverageFilter, !coverageFilter.contains(family.id) { continue }
-            if !query.isEmpty {
-                let matchesSearch = family.name.localizedCaseInsensitiveContains(query)
-                    || family.localizedName.localizedCaseInsensitiveContains(query)
-                    || family.localizedNames.values.contains { $0.localizedCaseInsensitiveContains(query) }
-                    || family.manufacturer.localizedCaseInsensitiveContains(query)
-                    || (catalog.userTags[family.id]?.contains { $0.localizedCaseInsensitiveContains(query) } ?? false)
-                guard matchesSearch else { continue }
+            let input = snapshot()
+            let compute = compute
+            let worker = Task.detached(priority: .userInitiated) { try await compute(input, request) }
+            let matches = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
             }
-            if let category, family.category != category { continue }
-            switch activationFilter {
-            case .all:
-                break
-            case .enabled:
-                guard family.isEnabled else { continue }
-            case .disabled:
-                guard !family.isEnabled else { continue }
-            }
-            matches.append(family)
+            try Task.checkCancellation()
+            guard sequence == preparationSequence else { return }
+            filterRevision &+= 1
+            let output = FilterOutput(revision: filterRevision, families: matches.families,
+                                      ids: matches.ids, sectionIsEmpty: matches.sectionIsEmpty,
+                                      mixedPairs: matches.mixedPairs)
+            preparedResults.insert(output, forKey: request, cost: max(1, output.ids.count))
+            presentedOutput = output
+            presentedRequest = request
+        } catch {
+            // Filtering has no I/O failure mode; its only thrown error is
+            // cancellation. A cancelled request must never publish results.
         }
+    }
 
-        // The catalog is already in name order. Other base orders retain a
-        // name tiebreaker, then stable partitions add independent priorities.
-        if sortOrder != .name {
-            matches.sort { lhs, rhs in
-                switch sortOrder {
-                case .name:
-                    break
-                case .manufacturer:
-                    let comparison = lhs.manufacturer.localizedStandardCompare(rhs.manufacturer)
-                    if comparison != .orderedSame { return comparison == .orderedAscending }
-                case .dateAdded:
-                    let lhsTime = catalog.addedTime(for: lhs)
-                    let rhsTime = catalog.addedTime(for: rhs)
-                    if lhsTime != rhsTime { return lhsTime > rhsTime }
-                }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            }
-        }
-        if activatedFirst {
-            matches = matches.filter(\.isEnabled) + matches.filter { !$0.isEnabled }
-        }
-        if favoritesFirst {
-            // Favorites retain priority over enabled status, as before.
-            matches = matches.filter { catalog.favorites.contains($0.id) }
-                + matches.filter { !catalog.favorites.contains($0.id) }
-        }
+    func cancelPreparation() {
+        preparationSequence &+= 1
+    }
 
-        let output = FilterOutput(
-            families: matches,
-            ids: matches.map(\.id),
-            sectionIsEmpty: sectionMatches == 0
-        )
-        cachedOutput = (key, output)
-        return output
+    func rows(for output: FilterOutput, expanded: Set<FontFamily.ID>, styles: Set<FontFamily.ID>) -> FontLibraryRows {
+        let key = RowKey(revision: output.revision, expanded: expanded, styles: styles)
+        if let cachedRows, cachedRows.key == key { return cachedRows.output }
+        let rows = FontLibraryRows(families: output.families, familyIDs: output.ids, expanded: expanded, styles: styles)
+        cachedRows = (key, rows)
+        return rows
     }
 
     func clearFilters() {
@@ -209,35 +187,45 @@ final class LibraryViewState: ObservableObject {
             return
         }
 
+        coverageTask?.cancel()
         if appliedCoverage?.text == request.text,
            appliedCoverage?.familiesRevision == request.familiesRevision {
             return
         }
 
-        coverageTask?.cancel()
-        let scalars = CoverageText.requiredScalars(in: request.text)
-        let queries = catalog.families.compactMap { family -> CoverageFaceQuery? in
-            guard let face = family.previewFace else { return nil }
-            return CoverageFaceQuery(
-                familyID: family.id,
-                postScriptName: face.postScriptName,
-                fileURL: face.fileURL
-            )
+        if let matches = coverageResults.value(forKey: request) {
+            appliedCoverage = AppliedCoverage(text: request.text, familiesRevision: request.familiesRevision, matches: matches)
+            coverageRevision += 1
+            return
         }
         coverageTask = Task { [weak self] in
-            let matches = await catalog.coverageMatches(families: queries, scalars: scalars)
-            guard !Task.isCancelled, let self else { return }
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            guard let self, !Task.isCancelled,
+                  self.coverageRequest(catalog: catalog) == request else { return }
+            let queries = catalog.families.compactMap { family -> CoverageFaceQuery? in
+                guard let face = family.previewFace else { return nil }
+                return CoverageFaceQuery(familyID: family.id, postScriptName: face.postScriptName, fileURL: face.fileURL)
+            }
+            let matches = await catalog.coverageMatches(
+                families: queries, scalars: CoverageText.requiredScalars(in: request.text)
+            )
+            guard !Task.isCancelled, self.coverageRequest(catalog: catalog) == request else { return }
+            self.coverageResults.insert(matches, forKey: request, cost: max(1, matches.count))
             self.appliedCoverage = AppliedCoverage(
-                text: request.text,
-                familiesRevision: request.familiesRevision,
-                matches: matches
+                text: request.text, familiesRevision: request.familiesRevision, matches: matches
             )
             self.coverageRevision += 1
         }
     }
 
+    func cancelCoverage() {
+        coverageTask?.cancel()
+        coverageTask = nil
+    }
+
     private var previewCoverageText: String {
-        previewText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scalars = CoverageText.requiredScalars(in: previewText.trimmingCharacters(in: .whitespacesAndNewlines))
+        return String(String.UnicodeScalarView(scalars.sorted { $0.value < $1.value }))
     }
 
     /// Keeps the selection valid after the catalog changes and selects the first
@@ -338,30 +326,7 @@ final class LibraryViewState: ObservableObject {
         selection = [pair.selectionID]
     }
 
-    private func matchesSection(
-        _ family: FontFamily, catalog: FontCatalog,
-        folder: URL?, tagIDs: Set<FontFamily.ID>?
-    ) -> Bool {
-        switch librarySelection {
-        case .section(let section):
-            if let provider = section.provider { return family.source == .provider(provider) }
-            switch section {
-            case .all: return true
-            case .favorites: return catalog.favorites.contains(family.id)
-            case .system: return family.source == .system
-            case .local: return family.source == .local
-            case .duplicates: return catalog.duplicatesByFamily[family.id] != nil
-            default: return false
-            }
-        case .systemScope(let scope):
-            return catalog.familySystemScopes[family.id]?.contains(scope) ?? false
-        case .folder:
-            guard let folder else { return false }
-            return catalog.familyFolderAncestors[family.id]?.contains(folder) ?? false
-        case .tag:
-            return tagIDs?.contains(family.id) ?? false
-        }
-    }
+
 }
 
 /// The list selection value of an expanded style row. Family ids are folded

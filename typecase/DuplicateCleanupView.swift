@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct DuplicateCleanupView: View {
-    @ObservedObject var catalog: FontCatalog
+    @Bindable var catalog: FontCatalog
     let duplicates: [FontDuplicate]
     @Environment(\.dismiss) private var dismiss
     @State private var scannedFiles: [DuplicateCleanupFile] = []

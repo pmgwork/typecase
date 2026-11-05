@@ -4,8 +4,8 @@ import SwiftUI
 /// Native pop-up menus preserve attributed category titles, including while
 /// highlighted, and retain standard keyboard navigation and checkmarks.
 struct LibraryFilterMenu: NSViewRepresentable {
-    @ObservedObject var viewState: LibraryViewState
-    @EnvironmentObject private var settings: AppSettings
+    @Bindable var viewState: LibraryViewState
+    @Environment(AppSettings.self) private var settings
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 

@@ -1,6 +1,6 @@
 import AppKit
 import CoreText
-import Combine
+import Observation
 
 /// The shared, app-lifetime font library.
 ///
@@ -8,28 +8,29 @@ import Combine
 /// every window sees the same catalog and only one scan runs at a time. Window
 /// state (selection, filters, preview settings) lives in `LibraryViewState`.
 @MainActor
-final class FontCatalog: ObservableObject {
-    @Published private(set) var families: [FontFamily] = []
-    @Published private(set) var folders: [URL] = []
-    @Published private(set) var folderTrees: [FontFolderNode] = []
-    @Published private(set) var favorites: Set<String> = []
+@Observable
+final class FontCatalog {
+    private(set) var families: [FontFamily] = []
+    private(set) var folders: [URL] = []
+    private(set) var folderTrees: [FontFolderNode] = []
+    private(set) var favorites: Set<String> = []
     /// Saved Japanese + Latin combinations, in the order they were created.
-    @Published private(set) var mixedPairs: [FontPair] = []
-    @Published private(set) var userTags: [String: Set<String>] = [:]
+    private(set) var mixedPairs: [FontPair] = []
+    private(set) var userTags: [String: Set<String>] = [:]
     /// Tag names the user created. A tag stays in the sidebar while no font
     /// carries it, so it can be prepared before it is assigned.
-    @Published private(set) var knownTags: Set<String> = []
-    @Published private(set) var isLoading = false
-    @Published var errorMessage: String?
-    @Published private(set) var activationCompletedFiles = 0
-    @Published private(set) var activationTotalFiles = 0
-    @Published private(set) var isUpdatingActivation = false
-    private var pendingActivationOperations = 0
+    private(set) var knownTags: Set<String> = []
+    private(set) var isLoading = false
+    var errorMessage: String?
+    private(set) var activationCompletedFiles = 0
+    private(set) var activationTotalFiles = 0
+    private(set) var isUpdatingActivation = false
+    @ObservationIgnored private var pendingActivationOperations = 0
     private static let registrationBatchSize = 32
     /// Increments whenever catalog or user data changes; invalidates derived caches.
-    @Published private(set) var dataRevision = 0
+    private(set) var dataRevision = 0
     /// Increments when the family list changes; windows use it to reconcile selection.
-    @Published private(set) var familiesRevision = 0
+    private(set) var familiesRevision = 0
 
     private(set) var familyByID: [FontFamily.ID: FontFamily] = [:]
     private(set) var familyIDs: Set<FontFamily.ID> = []
@@ -55,33 +56,34 @@ final class FontCatalog: ObservableObject {
     private let registrationQueue = SerialWorkQueue()
     private let coverage = FontCoverage()
 
-    private var activeManagedNames: Set<String> = []
+    @ObservationIgnored private var activeManagedNames: Set<String> = []
     /// Names the user deactivated since the last installed-font scan. The scan's
     /// installed records may still list them, so they are masked when regrouping.
-    private var deactivatedManagedNames: Set<String> = []
-    private var localizedNameCache: [URL: [String: FontNameTable.LocalizedFamily]] = [:]
-    private var fileCache: [URL: CachedFontFile] = [:]
-    private var installedRecords: [FaceRecord] = []
-    private var folderRecords: [FaceRecord] = []
-    private var installedSeeds: [InstalledFaceSeed] = []
-    private var scannedRoots: [URL] = []
+    @ObservationIgnored private var deactivatedManagedNames: Set<String> = []
+    @ObservationIgnored private var localizedNameCache: [URL: [String: FontNameTable.LocalizedFamily]] = [:]
+    @ObservationIgnored private var fileCache: [URL: CachedFontFile] = [:]
+    @ObservationIgnored private var installedRecords: [FaceRecord] = []
+    @ObservationIgnored private var folderRecords: [FaceRecord] = []
+    @ObservationIgnored private var installedSeeds: [InstalledFaceSeed] = []
+    @ObservationIgnored private var scannedRoots: [URL] = []
     /// The provider manifest names the cached records were classified with.
-    private var manifestNames: [String: Set<String>]?
+    @ObservationIgnored private var manifestNames: [String: Set<String>]?
     private let snapshotStore = FontScanSnapshotStore()
-    private var snapshotSequence = 0
+    @ObservationIgnored private var snapshotSequence = 0
     /// Whether the snapshot on disk matches the current scan results.
-    private var snapshotIsCurrent = false
-    private var metadataCache: [URL: [String: FontNameTable.Metadata]] = [:]
+    @ObservationIgnored private var snapshotIsCurrent = false
+    @ObservationIgnored private var metadataCache = BoundedCache<URL, [String: FontNameTable.Metadata]>(countLimit: 128, costLimit: 1024)
     /// Each face's variable axes by PostScript name; nil marks a static face.
-    private var variableInfoCache: [String: VariableFontInfo?] = [:]
-    private var lastDirectoryFingerprint: UInt64 = 0
-    private var securityScopedURLs: [URL] = []
-    private var refreshTask: Task<Void, Never>?
-    private var refreshQueued = false
-    private var userRegistrationRevision = 0
-    private var hasLoadedOnce = false
-    private var hasStarted = false
-    private var backstopTimer: Timer?
+    @ObservationIgnored private var variableInfoCache = BoundedCache<String, VariableFontInfo?>(countLimit: 1024)
+    @ObservationIgnored private var securityScopedURLs: [URL] = []
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshQueued = false
+    @ObservationIgnored private var queuedPaths: Set<URL>?
+    @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var userRegistrationRevision = 0
+    @ObservationIgnored private var hasLoadedOnce = false
+    @ObservationIgnored private var hasStarted = false
+    @ObservationIgnored private var backstopTimer: Timer?
 
     init() {
         favorites = Set(defaults.stringArray(forKey: "favoriteFamilies") ?? [])
@@ -91,7 +93,7 @@ final class FontCatalog: ObservableObject {
         activeManagedNames = Set(defaults.stringArray(forKey: "activeManagedFonts") ?? [])
         mixedPairs = Self.loadMixedPairs(defaults: defaults)
         rebuildAllTags()
-        folderMonitor.onChanges = { [weak self] in self?.refresh() }
+        folderMonitor.onChanges = { [weak self] paths in self?.refresh(changedPaths: paths) }
     }
 
     /// Restores bookmarks and starts the first scan and folder monitoring.
@@ -100,7 +102,18 @@ final class FontCatalog: ObservableObject {
         guard !hasStarted else { return }
         hasStarted = true
         restoreFolders()
+        folderMonitor.update(roots: folders)
         startBackstopTimer()
+        lifecycleObservers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refresh() }
+        })
+        lifecycleObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refresh() }
+        })
         isLoading = true
         // Show the last launch's library first; the scan then checks it against
         // the fonts on disk and reparses only what changed.
@@ -112,6 +125,16 @@ final class FontCatalog: ObservableObject {
             if let snapshot { await self.adopt(snapshot) }
             self.refresh()
         }
+    }
+
+    /// Cheap copy-on-write snapshot for background list preparation.
+    func libraryFilterSnapshot(coverageMatches: Set<FontFamily.ID>?) -> LibraryFilterSnapshot {
+        LibraryFilterSnapshot(
+            families: families, familyByID: familyByID, favorites: favorites, userTags: userTags,
+            taggedFamilyIDs: taggedFamilyIDs, familySystemScopes: familySystemScopes,
+            familyFolderAncestors: familyFolderAncestors, duplicatesByFamily: duplicatesByFamily,
+            files: fileCache, mixedPairs: mixedPairs, coverageMatches: coverageMatches
+        )
     }
 
     // MARK: - User data
@@ -864,27 +887,34 @@ final class FontCatalog: ObservableObject {
 
     /// Requests a rescan. Requests that arrive while a scan is running are coalesced
     /// into a single follow-up scan.
-    func refresh() {
+    func refresh(changedPaths: Set<URL>? = nil) {
         if refreshTask != nil {
+            if !refreshQueued { queuedPaths = changedPaths }
+            else if let paths = changedPaths { queuedPaths = queuedPaths.map { $0.union(paths) } }
+            else { queuedPaths = nil }
             refreshQueued = true
             return
         }
         isLoading = true
         errorMessage = nil
         refreshTask = Task { [weak self] in
-            await self?.performRefresh()
+            await self?.performRefresh(changedPaths: changedPaths)
             guard let self else { return }
             self.refreshTask = nil
             if self.refreshQueued {
+                let paths = self.queuedPaths
                 self.refreshQueued = false
-                self.refresh()
+                self.queuedPaths = nil
+                self.refresh(changedPaths: paths)
             }
         }
     }
 
-    private func performRefresh() async {
+    private func performRefresh(changedPaths: Set<URL>?) async {
         let roots = folders
-        let seeds = await installedFaceSeeds()
+        // File events cannot change unrelated installed families. Full scans
+        // (launch, activation, wake, manual refresh, recovery) reconcile that set.
+        let seeds = changedPaths == nil ? await installedFaceSeeds() : installedSeeds
         let output = await engine.scan(FontScanInput(
             roots: roots,
             installedSeeds: seeds,
@@ -893,7 +923,8 @@ final class FontCatalog: ObservableObject {
             previousFiles: fileCache,
             previousRoots: scannedRoots,
             previousManifestNames: manifestNames,
-            localizedNameCache: localizedNameCache
+            localizedNameCache: localizedNameCache,
+            changedPaths: changedPaths
         ))
 
         // Grouping and localized name sorting can be expensive for large font
@@ -902,16 +933,29 @@ final class FontCatalog: ObservableObject {
         let registrationRevision = userRegistrationRevision
         let activeNames = activeManagedNames
         let deactivatedNames = deactivatedManagedNames
+        let oldInstalled = installedRecords
+        let oldFolder = folderRecords
+        let previousFamilies = families
+        let canReuseFamilies = hasLoadedOnce
         let grouped: [FontFamily]? = output.hasChanges || !hasLoadedOnce
             ? await Task.detached(priority: .userInitiated) {
-                Self.group(
-                    installedRecords: output.installedRecords,
-                    folderRecords: output.folderRecords,
-                    activeNames: activeNames,
-                    deactivatedNames: deactivatedNames
+                let old = Set(oldInstalled + oldFolder)
+                let new = Set(output.installedRecords + output.folderRecords)
+                let affected = Set(old.symmetricDifference(new).map { Self.familyID(for: $0.family) })
+                if canReuseFamilies {
+                    let rebuilt = Self.group(
+                        installedRecords: output.installedRecords.filter { affected.contains(Self.familyID(for: $0.family)) },
+                        folderRecords: output.folderRecords.filter { affected.contains(Self.familyID(for: $0.family)) },
+                        activeNames: activeNames, deactivatedNames: deactivatedNames
+                    )
+                    return (previousFamilies.filter { !affected.contains($0.id) } + rebuilt)
+                        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                }
+                return Self.group(
+                    installedRecords: output.installedRecords, folderRecords: output.folderRecords,
+                    activeNames: activeNames, deactivatedNames: deactivatedNames
                 )
-            }.value
-            : nil
+            }.value : nil
 
         localizedNameCache = output.localizedNameCache
         fileCache = output.files
@@ -921,15 +965,17 @@ final class FontCatalog: ObservableObject {
         // them the installed set looks changed on every refresh.
         installedSeeds = seeds
         manifestNames = output.manifestNames
-        lastDirectoryFingerprint = output.directoryFingerprint
 
-        if !output.changedFiles.isEmpty {
+        if !output.invalidatedFiles.isEmpty {
             // Coverage is read from the font files themselves, so replaced
             // files must not keep their cached character sets or metadata.
-            let changedFiles = Set(output.changedFiles)
-            metadataCache.removeAll()
-            variableInfoCache.removeAll()
-            Task { await coverage.invalidate(urls: changedFiles) }
+            let changedFiles = output.invalidatedFiles
+            let names = Set((oldInstalled + oldFolder).filter {
+                $0.face.fileURL.map { changedFiles.contains($0.standardizedFileURL) } == true
+            }.map { $0.face.postScriptName })
+            for url in changedFiles { metadataCache.removeValue(forKey: url) }
+            variableInfoCache.remove { names.contains($0) }
+            await coverage.invalidate(urls: changedFiles)
         }
 
         if output.hasChanges || !hasLoadedOnce {
@@ -1256,13 +1302,13 @@ final class FontCatalog: ObservableObject {
     /// A face's variable axes and its own coordinates, or nil for a static
     /// face. Cached per face, so expanding a list row again reads nothing.
     func variableInfo(for face: FontFace) async -> VariableFontInfo? {
-        if let cached = variableInfoCache[face.postScriptName] { return cached }
+        if let cached = variableInfoCache.value(forKey: face.postScriptName) { return cached }
         let info = await Task.detached(priority: .userInitiated) {
             FontResolver.backgroundVariableInfo(
                 postScriptName: face.postScriptName, fileURL: face.fileURL, size: FontCatalog.variableInfoSize
             )
         }.value
-        variableInfoCache[face.postScriptName] = info
+        variableInfoCache.insert(info, forKey: face.postScriptName)
         return info
     }
 
@@ -1275,12 +1321,14 @@ final class FontCatalog: ObservableObject {
     func fontMetadata(forPostScriptName name: String?, fileURL: URL?) async -> FontNameTable.Metadata? {
         guard let fileURL else { return nil }
         let key = (name ?? "").lowercased()
-        if let cached = metadataCache[fileURL]?[key] { return cached }
+        if let cached = metadataCache.value(forKey: fileURL)?[key] { return cached }
         let metadata = await Task.detached(priority: .userInitiated) {
             FontNameTable.metadata(forPostScriptName: name, inFontAt: fileURL)
         }.value
         guard let metadata else { return nil }
-        metadataCache[fileURL, default: [:]][key] = metadata
+        var entries = metadataCache.value(forKey: fileURL) ?? [:]
+        entries[key] = metadata
+        metadataCache.insert(entries, forKey: fileURL, cost: entries.count)
         return metadata
     }
 
@@ -1557,7 +1605,7 @@ final class FontCatalog: ObservableObject {
                 ))
             }
         }
-        return seeds
+        return seeds.sorted { $0.postScriptName < $1.postScriptName }
     }
 
     /// How long the installed-font listing may hold the main actor at a time:
@@ -1618,23 +1666,19 @@ final class FontCatalog: ObservableObject {
 
     // MARK: - Backstop
 
-    /// A low-frequency directory check that catches changes FSEvents may have missed.
+    /// Events handle ordinary changes; a rare full reconciliation recovers
+    /// from missed events and provider/installed-font changes while active.
     private func startBackstopTimer() {
         backstopTimer?.invalidate()
-        backstopTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                await self?.checkDirectoryFingerprint()
+        backstopTimer = Timer.scheduledTimer(withTimeInterval: 15 * 60, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, NSApp.isActive, self.refreshTask == nil else { return }
+                self.refresh()
             }
         }
-        backstopTimer?.tolerance = 15
+        backstopTimer?.tolerance = 60
     }
 
-    private func checkDirectoryFingerprint() async {
-        guard hasLoadedOnce, !folders.isEmpty, refreshTask == nil else { return }
-        let fingerprint = await engine.directoryFingerprint(roots: folders)
-        guard fingerprint != lastDirectoryFingerprint else { return }
-        refresh()
-    }
 }
 
 /// Serializes asynchronous work that must not interleave on the main actor.

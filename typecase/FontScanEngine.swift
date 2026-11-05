@@ -5,7 +5,7 @@ import Foundation
 ///
 /// The `installed` flag on the face is a placeholder: the catalog recomputes it
 /// from the current activation state when records are applied.
-nonisolated struct FaceRecord: Codable, Sendable {
+nonisolated struct FaceRecord: Hashable, Codable, Sendable {
     let family: String
     /// The localized family names the face's file provides for the languages
     /// the face declares, by language.
@@ -70,6 +70,8 @@ nonisolated struct FontScanInput: Sendable {
     /// nil when there are no previous records.
     let previousManifestNames: [String: Set<String>]?
     let localizedNameCache: [URL: [String: FontNameTable.LocalizedFamily]]
+    /// nil requests a full recovery scan; otherwise only these paths are inspected.
+    var changedPaths: Set<URL>? = nil
 }
 
 nonisolated struct FontScanOutput: Sendable {
@@ -79,8 +81,8 @@ nonisolated struct FontScanOutput: Sendable {
     let localizedNameCache: [URL: [String: FontNameTable.LocalizedFamily]]
     /// Files that were added or whose modification date or size changed; these need registration.
     let changedFiles: [URL]
+    let invalidatedFiles: Set<URL>
     let folderTrees: [FontFolderNode]
-    let directoryFingerprint: UInt64
     /// The provider manifest names this scan classified sources with.
     let manifestNames: [String: Set<String>]
     let hasChanges: Bool
@@ -118,51 +120,81 @@ actor FontScanEngine {
 
     func scan(_ input: FontScanInput) -> FontScanOutput {
         var nameCache = input.localizedNameCache
-        var directoryDates: [String: TimeInterval] = [:]
-        var filesByRoot: [URL: [URL]] = [:]
-        var currentStamps: [URL: FontFileStamp] = [:]
         let manifestNames = providerManifestNames()
-
-        for root in input.roots {
-            // The enumerator reports a directory's contents, never the directory
-            // itself; include the root so entries added directly in it are seen.
-            let rootPath = root.standardizedFileURL.path
-            if directoryDates[rootPath] == nil {
-                directoryDates[rootPath] = (try? root.resourceValues(forKeys: [.contentModificationDateKey]))?
-                    .contentModificationDate?.timeIntervalSince1970 ?? 0
-            }
-
-            var rawFiles: [URL] = []
-            if let enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: [
-                    .isDirectoryKey, .isRegularFileKey, .contentModificationDateKey, .creationDateKey, .fileSizeKey,
-                ],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) {
-                for case let url as URL in enumerator {
-                    let values = try? url.resourceValues(forKeys: [
-                        .isDirectoryKey, .isRegularFileKey, .contentModificationDateKey, .creationDateKey, .fileSizeKey,
-                    ])
-                    if values?.isDirectory == true {
-                        let path = url.standardizedFileURL.path
-                        if directoryDates[path] == nil {
-                            directoryDates[path] = values?.contentModificationDate?.timeIntervalSince1970 ?? 0
-                        }
-                        continue
-                    }
-                    guard values?.isRegularFile == true,
-                          Self.fontExtensions.contains(url.pathExtension.lowercased()) else { continue }
-                    rawFiles.append(url)
-                    currentStamps[url] = FontFileStamp(
-                        modification: values?.contentModificationDate?.timeIntervalSince1970 ?? 0,
-                        creation: values?.creationDate?.timeIntervalSince1970 ?? 0,
-                        size: Int64(values?.fileSize ?? 0)
-                    )
-                }
-            }
-            filesByRoot[root] = rawFiles
+        let incremental = input.changedPaths != nil && input.roots == input.previousRoots
+        var currentStamps = incremental ? input.previousFiles.mapValues(\.stamp) : [:]
+        let paths = incremental ? Array(input.changedPaths!) : input.roots
+        let keys: Set<URLResourceKey> = [
+            .isDirectoryKey, .isRegularFileKey, .contentModificationDateKey, .creationDateKey, .fileSizeKey,
+        ]
+        func collect(_ url: URL) {
+            guard Self.fontExtensions.contains(url.pathExtension.lowercased()),
+                  let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { return }
+            currentStamps[url.standardizedFileURL] = FontFileStamp(
+                modification: values.contentModificationDate?.timeIntervalSince1970 ?? 0,
+                creation: values.creationDate?.timeIntervalSince1970 ?? 0,
+                size: Int64(values.fileSize ?? 0)
+            )
         }
+        // Coalesce parent/child events so a directory is never walked twice.
+        let normalized = Set(paths.flatMap { event -> [URL] in
+            let components = event.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+            return input.roots.compactMap { root -> URL? in
+                let root = root.standardizedFileURL
+                let rootComponents = root.resolvingSymlinksInPath().pathComponents
+                guard components.starts(with: rootComponents) else { return nil }
+                // FSEvents reports physical paths (e.g. /private/tmp), while
+                // a user-selected root can use an alias (e.g. /tmp). Keep the
+                // same spelling as the full scan's cache keys.
+                var path = root
+                for component in components.dropFirst(rootComponents.count) {
+                    path.appendPathComponent(component)
+                }
+                var ancestor = path
+                while ancestor.path != root.path {
+                    let values = try? ancestor.resourceValues(forKeys: [.isHiddenKey, .isPackageKey])
+                    if ancestor.lastPathComponent.hasPrefix(".") || values?.isHidden == true || values?.isPackage == true {
+                        return nil
+                    }
+                    let parent = ancestor.deletingLastPathComponent()
+                    guard parent.path != ancestor.path else { return nil }
+                    ancestor = parent
+                }
+                return path.standardizedFileURL
+            }
+        })
+        let normalizedPaths = Set(normalized.map(\.path))
+        func isCovered(_ url: URL, by paths: Set<String>, includingSelf: Bool) -> Bool {
+            var path = includingSelf ? url.path : url.deletingLastPathComponent().path
+            while true {
+                if paths.contains(path) { return true }
+                let parent = (path as NSString).deletingLastPathComponent
+                if parent == path || path.isEmpty { return false }
+                path = parent
+            }
+        }
+        let scanPaths = normalized.filter { !isCovered($0, by: normalizedPaths, includingSelf: false) }
+        if incremental {
+            let scopes = Set(scanPaths.map(\.path))
+            currentStamps = currentStamps.filter { !isCovered($0.key, by: scopes, includingSelf: true) }
+        }
+        for path in scanPaths {
+            if (try? path.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+                if let enumerator = FileManager.default.enumerator(
+                    at: path, includingPropertiesForKeys: Array(keys),
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                ) {
+                    for case let url as URL in enumerator { collect(url) }
+                }
+            } else {
+                collect(path)
+            }
+        }
+        let filesByRoot = Dictionary(uniqueKeysWithValues: input.roots.map { root in
+            let components = root.standardizedFileURL.pathComponents
+            return (root, currentStamps.keys.filter { $0.pathComponents.starts(with: components) }
+                .sorted { $0.path < $1.path })
+        })
 
         // A record's source depends on the provider manifests, so a changed
         // manifest reparses every file instead of reusing stale sources.
@@ -204,45 +236,54 @@ actor FontScanEngine {
             if let names = parsed.names { nameCache[url] = names }
         }
 
-        let installedChanged = input.previousInstalledSeeds != input.installedSeeds
+        let installedChanged = Set(input.previousInstalledSeeds) != Set(input.installedSeeds)
         let rootsChanged = input.previousRoots != input.roots
         let hasChanges = installedChanged || rootsChanged || manifestsChanged
             || !changed.isEmpty || !removed.isEmpty
 
-        // Installed metadata is reparsed when the installed set changes or when a file changed,
-        // because a file's faces can also appear in the installed font list.
-        let installedRecords: [FaceRecord]
-        if installedChanged || manifestsChanged || !changed.isEmpty || !removed.isEmpty {
-            // Neighboring seeds usually share a font file, so each chunk keeps
-            // its own name cache and reads a shared file's name table once.
-            let seeds = input.installedSeeds
-            let chunks = stride(from: 0, to: seeds.count, by: Self.installedChunkSize).map {
-                seeds[$0..<min($0 + Self.installedChunkSize, seeds.count)]
-            }
-            let knownNames = nameCache
-            let parsedChunks = Self.concurrentMap(chunks) { chunk in
-                var chunkNames = knownNames
-                let records = chunk.compactMap { seed in
-                    Self.makeRecord(
-                        descriptor: CTFontDescriptorCreateWithNameAndSize(seed.postScriptName as CFString, 0),
-                        fallbackURL: nil,
-                        fallbackFamily: seed.family,
-                        fallbackStyle: seed.styleName,
-                        fallbackWeight: seed.weight,
-                        managed: false,
-                        manifestNames: manifestNames,
-                        nameCache: &chunkNames
-                    )
-                }
-                return (records: records, names: chunkNames)
-            }
-            installedRecords = parsedChunks.flatMap(\.records)
-            for parsed in parsedChunks {
-                nameCache.merge(parsed.names) { current, _ in current }
-            }
-        } else {
-            installedRecords = input.previousInstalledRecords
+        // Reuse installed records independently. A local file change must not
+        // force metadata extraction for unrelated installed faces.
+        let previousSeeds = Set(input.previousInstalledSeeds)
+        let previousByName = Dictionary(input.previousInstalledRecords.map {
+            ($0.face.postScriptName, $0)
+        }, uniquingKeysWith: { first, _ in first })
+        let touchedURLs = Set(changed + removed)
+        var touchedNames: Set<String> = []
+        for url in touchedURLs {
+            touchedNames.formUnion(input.previousFiles[url]?.descriptorNames ?? [])
+            touchedNames.formUnion(files[url]?.descriptorNames ?? [])
         }
+        let seedsToParse = input.installedSeeds.filter { seed in
+            guard !manifestsChanged, previousSeeds.contains(seed),
+                  let record = previousByName[seed.postScriptName] else { return true }
+            return touchedNames.contains(seed.postScriptName)
+                || record.face.fileURL.map { touchedURLs.contains($0.standardizedFileURL) } == true
+        }
+        let chunks = stride(from: 0, to: seedsToParse.count, by: Self.installedChunkSize).map {
+            seedsToParse[$0..<min($0 + Self.installedChunkSize, seedsToParse.count)]
+        }
+        let knownNames = nameCache
+        let parsedChunks = Self.concurrentMap(chunks) { chunk in
+            var chunkNames = knownNames
+            let records = chunk.compactMap { seed in
+                Self.makeRecord(
+                    descriptor: CTFontDescriptorCreateWithNameAndSize(seed.postScriptName as CFString, 0),
+                    fallbackURL: nil, fallbackFamily: seed.family,
+                    fallbackStyle: seed.styleName, fallbackWeight: seed.weight,
+                    managed: false, manifestNames: manifestNames, nameCache: &chunkNames
+                )
+            }
+            return (records: records, names: chunkNames)
+        }
+        let parsedByName = Dictionary(parsedChunks.flatMap(\.records).map {
+            ($0.face.postScriptName, $0)
+        }, uniquingKeysWith: { first, _ in first })
+        let reparsedNames = Set(seedsToParse.map(\.postScriptName))
+        let installedRecords = input.installedSeeds.compactMap { seed in
+            reparsedNames.contains(seed.postScriptName)
+                ? parsedByName[seed.postScriptName] : previousByName[seed.postScriptName]
+        }
+        for parsed in parsedChunks { nameCache.merge(parsed.names) { current, _ in current } }
 
         var folderRecords: [FaceRecord] = []
         for root in input.roots {
@@ -263,52 +304,11 @@ actor FontScanEngine {
             files: files,
             localizedNameCache: nameCache,
             changedFiles: changed,
+            invalidatedFiles: touchedURLs,
             folderTrees: folderTrees,
-            directoryFingerprint: Self.fingerprint(directoryDates),
             manifestNames: manifestNames,
             hasChanges: hasChanges
         )
-    }
-
-    /// A cheap directory-level fingerprint used to catch file system changes that
-    /// FSEvents may have missed. Directory modification dates cover added, removed,
-    /// renamed, and replaced entries anywhere in the tree, including each root
-    /// itself. An in-place edit that touches no directory entry still relies on
-    /// FSEvents.
-    func directoryFingerprint(roots: [URL]) -> UInt64 {
-        var directoryDates: [String: TimeInterval] = [:]
-        for root in roots {
-            // The enumerator reports a directory's contents, never the directory
-            // itself; include the root so entries added directly in it are seen.
-            let rootPath = root.standardizedFileURL.path
-            if directoryDates[rootPath] == nil {
-                directoryDates[rootPath] = (try? root.resourceValues(forKeys: [.contentModificationDateKey]))?
-                    .contentModificationDate?.timeIntervalSince1970 ?? 0
-            }
-
-            guard let enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else { continue }
-            for case let url as URL in enumerator {
-                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
-                guard values?.isDirectory == true else { continue }
-                let path = url.standardizedFileURL.path
-                guard directoryDates[path] == nil else { continue }
-                directoryDates[path] = values?.contentModificationDate?.timeIntervalSince1970 ?? 0
-            }
-        }
-        return Self.fingerprint(directoryDates)
-    }
-
-    private static func fingerprint(_ directoryDates: [String: TimeInterval]) -> UInt64 {
-        var hasher = Hasher()
-        for path in directoryDates.keys.sorted() {
-            hasher.combine(path)
-            hasher.combine(directoryDates[path] ?? 0)
-        }
-        return UInt64(bitPattern: Int64(hasher.finalize()))
     }
 
     // MARK: - Parsing
@@ -461,10 +461,11 @@ actor FontScanEngine {
     private func makeFolderTree(root: URL, fontFiles: [URL]) -> FontFolderNode {
         let normalizedRoot = root.standardizedFileURL
         var childrenByFolder: [URL: Set<URL>] = [:]
+        let rootComponents = normalizedRoot.pathComponents
 
         for file in fontFiles {
             var child = file.standardizedFileURL.deletingLastPathComponent()
-            while child != normalizedRoot, child.isContained(in: normalizedRoot) {
+            while child.path != normalizedRoot.path, child.pathComponents.starts(with: rootComponents) {
                 let parent = child.deletingLastPathComponent()
                 childrenByFolder[parent, default: []].insert(child)
                 child = parent

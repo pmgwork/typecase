@@ -39,7 +39,7 @@ final class QuickLookController {
         // A borderless panel draws no frame, so the content clips itself to
         // the rounded shape and the shadow follows it.
         let hosting = NSHostingView(rootView: QuickLookView(catalog: catalog, viewState: viewState, controller: self)
-            .environmentObject(settings))
+            .environment(settings))
         hosting.wantsLayer = true
         hosting.layer?.cornerRadius = Self.cornerRadius
         hosting.layer?.cornerCurve = .continuous
@@ -178,10 +178,10 @@ private final class QuickLookPanel: NSPanel {
 /// bar laid out like Finder's Quick Look: close and fill-screen buttons on
 /// the left, the font's name, and Show in Finder on the right.
 private struct QuickLookView: View {
-    @ObservedObject var catalog: FontCatalog
-    @ObservedObject var viewState: LibraryViewState
+    @Bindable var catalog: FontCatalog
+    @Bindable var viewState: LibraryViewState
     let controller: QuickLookController
-    @EnvironmentObject private var settings: AppSettings
+    @Environment(AppSettings.self) private var settings
     @State private var fillsScreen = false
     /// The style chosen in the bar for a selected family row. It belongs to
     /// the panel, not the library, and resets when the selection moves.

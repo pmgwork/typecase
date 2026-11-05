@@ -1,23 +1,26 @@
 import AppKit
 import CoreText
 import SwiftUI
+import Observation
 
 /// Caches whether a PostScript name resolves to an installed font.
 ///
 /// `NSFont(name:size:)` performs a Core Text lookup on every call, and previews
 /// query it whenever a row is evaluated. Registration changes invalidate the cache.
 @MainActor
+@Observable
 final class FontResolver {
+    private(set) var revision = 0
     static let shared = FontResolver()
 
-    private var availability: [String: Bool] = [:]
-    private var descriptorsByURL: [URL: [String: CTFontDescriptor]] = [:]
-    private var unreadableURLs: Set<URL> = []
+    @ObservationIgnored private var availability = BoundedCache<String, Bool>(countLimit: 2048)
+    @ObservationIgnored private var descriptorsByURL = BoundedCache<URL, [String: CTFontDescriptor]>(countLimit: 128, costLimit: 2048)
+    @ObservationIgnored private var unreadableURLs = BoundedCache<URL, Bool>(countLimit: 128)
 
     func isAvailable(_ postScriptName: String) -> Bool {
-        if let cached = availability[postScriptName] { return cached }
+        if let cached = availability.value(forKey: postScriptName) { return cached }
         let available = NSFont(name: postScriptName, size: 12) != nil
-        availability[postScriptName] = available
+        availability.insert(available, forKey: postScriptName)
         return available
     }
 
@@ -176,12 +179,12 @@ final class FontResolver {
 
     private func descriptor(postScriptName: String, fileURL: URL) -> CTFontDescriptor? {
         let url = fileURL.standardizedFileURL
-        if let cached = descriptorsByURL[url] {
+        if let cached = descriptorsByURL.value(forKey: url) {
             return cached[postScriptName]
         }
-        guard !unreadableURLs.contains(url),
+        guard unreadableURLs.value(forKey: url) == nil,
               let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] else {
-            unreadableURLs.insert(url)
+            unreadableURLs.insert(true, forKey: url)
             return nil
         }
 
@@ -192,22 +195,24 @@ final class FontResolver {
                 byName[name] = descriptor
             }
         }
-        descriptorsByURL[url] = byName
+        descriptorsByURL.insert(byName, forKey: url, cost: max(1, byName.count))
         return byName[postScriptName]
     }
 
     func invalidate() {
-        availability.removeAll(keepingCapacity: true)
-        descriptorsByURL.removeAll(keepingCapacity: true)
-        unreadableURLs.removeAll(keepingCapacity: true)
+        revision += 1
+        availability.removeAll()
+        descriptorsByURL.removeAll()
+        unreadableURLs.removeAll()
     }
 
     func invalidate(names: Set<String>, urls: Set<URL>) {
+        revision += 1
         for name in names { availability.removeValue(forKey: name) }
         for url in urls {
             let normalized = url.standardizedFileURL
             descriptorsByURL.removeValue(forKey: normalized)
-            unreadableURLs.remove(normalized)
+            unreadableURLs.removeValue(forKey: normalized)
         }
     }
 }

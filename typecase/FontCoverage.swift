@@ -20,10 +20,10 @@ actor FontCoverage {
         let fileURL: URL?
     }
 
-    private var characterSets: [FaceKey: CFCharacterSet] = [:]
-    private var unavailableFaces: Set<FaceKey> = []
-    private var descriptorsByURL: [URL: [String: CTFontDescriptor]] = [:]
-    private var unreadableURLs: Set<URL> = []
+    private var characterSets = BoundedCache<FaceKey, CFCharacterSet>(countLimit: 512, costLimit: 8 * 1024 * 1024)
+    private var unavailableFaces = BoundedCache<FaceKey, Bool>(countLimit: 512)
+    private var descriptorsByURL = BoundedCache<URL, [String: CTFontDescriptor]>(countLimit: 128, costLimit: 2048)
+    private var unreadableURLs = BoundedCache<URL, Bool>(countLimit: 128)
 
     /// The families whose preview face can display every scalar.
     func matchingFamilies(
@@ -89,29 +89,26 @@ actor FontCoverage {
     func invalidate(urls: Set<URL>) {
         guard !urls.isEmpty else { return }
         let normalized = Set(urls.map(\.standardizedFileURL))
-        characterSets = characterSets.filter { key, _ in
-            key.fileURL.map { !normalized.contains($0) } ?? true
-        }
-        unavailableFaces = unavailableFaces.filter { key in
-            key.fileURL.map { !normalized.contains($0) } ?? true
-        }
+        characterSets.remove { key in key.fileURL.map { normalized.contains($0) } ?? false }
+        unavailableFaces.remove { key in key.fileURL.map { normalized.contains($0) } ?? false }
         for url in normalized {
             descriptorsByURL.removeValue(forKey: url)
-            unreadableURLs.remove(url)
+            unreadableURLs.removeValue(forKey: url)
         }
     }
 
     // MARK: - Resolution
 
     private func characterSet(for key: FaceKey) -> CFCharacterSet? {
-        if let cached = characterSets[key] { return cached }
-        guard !unavailableFaces.contains(key) else { return nil }
+        if let cached = characterSets.value(forKey: key) { return cached }
+        guard unavailableFaces.value(forKey: key) == nil else { return nil }
         guard let font = resolveFont(for: key) else {
-            unavailableFaces.insert(key)
+            unavailableFaces.insert(true, forKey: key)
             return nil
         }
         let characterSet = CTFontCopyCharacterSet(font)
-        characterSets[key] = characterSet
+        let planes = (0...16).filter { CFCharacterSetHasMemberInPlane(characterSet, CFIndex($0)) }.count
+        characterSets.insert(characterSet, forKey: key, cost: max(1, planes) * 8192)
         return characterSet
     }
 
@@ -129,10 +126,10 @@ actor FontCoverage {
     }
 
     private func descriptors(for url: URL) -> [String: CTFontDescriptor] {
-        if let cached = descriptorsByURL[url] { return cached }
-        guard !unreadableURLs.contains(url),
+        if let cached = descriptorsByURL.value(forKey: url) { return cached }
+        guard unreadableURLs.value(forKey: url) == nil,
               let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] else {
-            unreadableURLs.insert(url)
+            unreadableURLs.insert(true, forKey: url)
             return [:]
         }
 
@@ -143,7 +140,7 @@ actor FontCoverage {
                 byName[name] = descriptor
             }
         }
-        descriptorsByURL[url] = byName
+        descriptorsByURL.insert(byName, forKey: url, cost: max(1, byName.count))
         return byName
     }
 }

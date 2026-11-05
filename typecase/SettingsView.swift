@@ -17,12 +17,13 @@ struct SettingsView: View {
 }
 
 private struct GeneralSettingsView: View {
-    @EnvironmentObject private var settings: AppSettings
+    @Environment(AppSettings.self) private var settings
     @EnvironmentObject private var updater: AppUpdater
     @StateObject private var loginItem = LoginItemController()
     @State private var lastUpdateCheckDate: Date?
 
     var body: some View {
+        @Bindable var settings = settings
         Form {
             Section {
                 Picker(String(localized: "App Language"), selection: $settings.appLanguage) {
@@ -123,10 +124,11 @@ private struct GeneralSettingsView: View {
 }
 
 private struct SidebarSettingsView: View {
-    @EnvironmentObject private var settings: AppSettings
-    @EnvironmentObject private var catalog: FontCatalog
+    @Environment(AppSettings.self) private var settings
+    @Environment(FontCatalog.self) private var catalog
 
     var body: some View {
+        @Bindable var settings = settings
         Form {
             Section(String(localized: "Show these items in the sidebar:")) {
                 SidebarItemToggle(
@@ -206,7 +208,7 @@ private struct SidebarItemToggle: View {
 }
 
 private struct PreviewSettingsView: View {
-    @EnvironmentObject private var settings: AppSettings
+    @Environment(AppSettings.self) private var settings
 
     var body: some View {
         Form {
@@ -241,7 +243,7 @@ private struct PreviewSettingsView: View {
 
 #Preview {
     SettingsView()
-        .environmentObject(AppSettings())
-        .environmentObject(FontCatalog())
+        .environment(AppSettings())
+        .environment(FontCatalog())
         .environmentObject(AppUpdater())
 }

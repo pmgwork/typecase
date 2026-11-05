@@ -36,8 +36,26 @@ struct MixedFontPreview: View {
             .modifier(SpecimenTextColor(color: textColor))
     }
 
-    @ViewBuilder
     private var mixedText: some View {
+        MixedPreviewContent(
+            text: text, size: size, lines: lines, fonts: fonts,
+            typesetting: typesetting, resolutionRevision: FontResolver.shared.revision
+        ).equatable()
+    }
+}
+
+/// Colors are applied outside this boundary, so changing ink or background
+/// never repeats font resolution and character-spacing calculations.
+private struct MixedPreviewContent: View, Equatable {
+    let text: String
+    let size: CGFloat
+    let lines: Int?
+    let fonts: [MixedScript: PreviewFaceSpec]
+    let typesetting: TypesettingOptions
+    let resolutionRevision: Int
+
+    @ViewBuilder
+    var body: some View {
         if let lines {
             Text(attributedText)
                 .lineLimit(lines)

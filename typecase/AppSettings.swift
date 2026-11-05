@@ -1,69 +1,70 @@
 import AppKit
-import Combine
+import Observation
 import Foundation
 import SwiftUI
 
 /// App-wide preferences, persisted in `UserDefaults`, shared by every window
 /// and the Settings scene.
 @MainActor
-final class AppSettings: ObservableObject {
-    @Published var appLanguage: AppLanguage {
+@Observable
+final class AppSettings {
+    var appLanguage: AppLanguage {
         didSet { appLanguage.save(to: defaults) }
     }
 
     static let defaultPreviewSize: Double = 32
     static let previewSizeRange: ClosedRange<Double> = 18...72
 
-    @Published var previewSize: Double {
+    var previewSize: Double {
         didSet { defaults.set(previewSize, forKey: Key.previewSize) }
     }
     /// The preview sample text per language. A missing entry means the
     /// language's built-in default.
-    @Published private(set) var sampleTexts: [FontLanguage: String] {
+    private(set) var sampleTexts: [FontLanguage: String] {
         didSet { storeSampleTexts() }
     }
     /// The colors of the font specimens, chosen from the toolbar. `nil` follows
     /// the system appearance; a chosen color stays fixed across appearances.
-    @Published var previewBackgroundColor: Color? {
+    var previewBackgroundColor: Color? {
         didSet { store(previewBackgroundColor, forKey: Key.previewBackgroundColor) }
     }
-    @Published var previewTextColor: Color? {
+    var previewTextColor: Color? {
         didSet { store(previewTextColor, forKey: Key.previewTextColor) }
     }
-    @Published var favoritesFirst: Bool {
+    var favoritesFirst: Bool {
         didSet { defaults.set(favoritesFirst, forKey: Key.favoritesFirst) }
     }
-    @Published var activatedFirst: Bool {
+    var activatedFirst: Bool {
         didSet { defaults.set(activatedFirst, forKey: Key.activatedFirst) }
     }
-    @Published var showAllSection: Bool {
+    var showAllSection: Bool {
         didSet { defaults.set(showAllSection, forKey: Key.showAllSection) }
     }
-    @Published var showFavoritesSection: Bool {
+    var showFavoritesSection: Bool {
         didSet { defaults.set(showFavoritesSection, forKey: Key.showFavoritesSection) }
     }
-    @Published var showSystemSection: Bool {
+    var showSystemSection: Bool {
         didSet { defaults.set(showSystemSection, forKey: Key.showSystemSection) }
     }
-    @Published var showLocalSection: Bool {
+    var showLocalSection: Bool {
         didSet { defaults.set(showLocalSection, forKey: Key.showLocalSection) }
     }
     /// Provider sidebar visibility, keyed by `FontProvider.id`.
-    @Published private(set) var providerSections: [String: Bool] {
+    private(set) var providerSections: [String: Bool] {
         didSet { defaults.set(providerSections, forKey: Key.providerSections) }
     }
-    @Published var showTagsSection: Bool {
+    var showTagsSection: Bool {
         didSet { defaults.set(showTagsSection, forKey: Key.showTagsSection) }
     }
-    @Published var showMixedSection: Bool {
+    var showMixedSection: Bool {
         didSet { defaults.set(showMixedSection, forKey: Key.showMixedSection) }
     }
-    @Published var showDuplicatesSection: Bool {
+    var showDuplicatesSection: Bool {
         didSet { defaults.set(showDuplicatesSection, forKey: Key.showDuplicatesSection) }
     }
     /// Per-face variable-axis adjustments, keyed by PostScript name and the
     /// four-character axis tag.
-    @Published private(set) var variableAxes: [String: [String: Double]] {
+    private(set) var variableAxes: [String: [String: Double]] {
         didSet { defaults.set(variableAxes, forKey: Key.variableAxes) }
     }
 
@@ -74,9 +75,10 @@ final class AppSettings: ObservableObject {
     private(set) var lastSelection: [String]
     private(set) var lastLocation: String
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         appLanguage = AppLanguage.load(from: defaults, domain: Bundle.main.bundleIdentifier ?? "pmgwork.typecase")
         let storedSize = defaults.object(forKey: Key.previewSize) as? Double ?? Self.defaultPreviewSize
         previewSize = min(max(storedSize, Self.previewSizeRange.lowerBound), Self.previewSizeRange.upperBound)
