@@ -941,6 +941,8 @@ private struct FontLibraryView: View {
     @FocusState private var listFocused: Bool
     /// The destination whose list has finished its fade-in.
     @State private var revealedSelection: LibrarySelection?
+    /// Moves the rows when a filter or the preview text hides or shows fonts.
+    @State private var rowMotion = LibraryRowMotionState()
     /// Families whose styles are shown. Several can stay open at once so
     /// styles of different families can be selected together.
     @State private var expandedFamilyIDs: Set<FontFamily.ID> = []
@@ -970,7 +972,7 @@ private struct FontLibraryView: View {
             family: family,
             isExpanded: expandedFamilyIDs.contains(family.id),
             isUpdatingActivation: catalog.isUpdatingActivation,
-            previewText: settings.effectivePreviewText(for: family, entered: viewState.previewText),
+            previewText: settings.effectivePreviewText(for: family, entered: viewState.listPreviewText),
             previewSize: settings.previewSize,
             previewTextColor: settings.previewTextColor,
             isSelected: viewState.selection.contains(family.id),
@@ -1012,7 +1014,7 @@ private struct FontLibraryView: View {
             family: family,
             face: face,
             isUpdatingActivation: catalog.isUpdatingActivation,
-            previewText: settings.effectivePreviewText(for: family, entered: viewState.previewText),
+            previewText: settings.effectivePreviewText(for: family, entered: viewState.listPreviewText),
             previewSize: settings.previewSize,
             previewTextColor: settings.previewTextColor,
             isSelected: viewState.selection.contains(id),
@@ -1075,6 +1077,7 @@ private struct FontLibraryView: View {
                 .scrollContentBackground(.hidden)
                 .listStyle(.inset)
                 .environment(\.controlActiveState, .key)
+                .background(LibraryTableProbe(state: rowMotion))
                 .focused($listFocused)
                 // Space toggles Quick Look as in Finder; the panel follows the
                 // selection, so the arrow keys keep moving through the list.
@@ -1109,9 +1112,9 @@ private struct FontLibraryView: View {
             presentedContent
                 // Keep row replacement outside the animation transaction;
                 // the reveal below animates only the container's opacity.
-                // A preview-text change is the exception: its removed rows
-                // collapse and the rows below close the gap.
-                .transaction { if !$0.animatesLibraryRows { $0.animation = nil } }
+                // A filter change moves its rows itself
+                // (`LibraryRowMotionState.play`).
+                .transaction { $0.animation = nil }
                 .opacity(hidesContent ? 0 : 1)
                 .disabled(pending)
                 .accessibilityHidden(pending)
@@ -1141,14 +1144,29 @@ private struct FontLibraryView: View {
         }
         .task(id: request) {
             let animatesRows = !reduceMotion
-                && viewState.presentedRequest.map { request.differsOnlyInCoverage(from: $0) } == true
+                && viewState.presentedRequest.map { request.differsOnlyInFilters(from: $0) } == true
+            // A new order, or another category, is a new list: its rows rise
+            // in one after another rather than moving from where they were.
+            let reordersRows = !reduceMotion && viewState.presentedRequest.map {
+                request.differsOnlyInOrder(from: $0)
+                    || (request.differsOnlyInFilters(from: $0) && request.switchesCategory(from: $0))
+            } == true
             await viewState.prepare(request) {
                 catalog.libraryFilterSnapshot(coverageMatches: viewState.coverageFilter(catalog: catalog))
-            } install: { apply in
-                guard animatesRows else { return apply() }
-                var transaction = Transaction(animation: .easeInOut(duration: 0.2))
-                transaction.animatesLibraryRows = true
-                withTransaction(transaction, apply)
+            } install: { output, apply in
+                guard animatesRows || reordersRows, let current = viewState.presentedOutput else { return apply() }
+                let currentRows = viewState.rows(for: current, expanded: expandedFamilyIDs, styles: styleListFamilyIDs).entries
+                let nextRows = viewState.rows(for: output, expanded: expandedFamilyIDs, styles: styleListFamilyIDs).entries
+                let places = rowMotion.rowPlaces(currentRows)
+                apply()
+                if reordersRows {
+                    rowMotion.reveal(nextRows, from: places, anchoring: viewState.selection)
+                    return
+                }
+                rowMotion.play(nextRows, from: places,
+                               going: LibraryRowMotion.missing(current.ids, from: output.ids),
+                               coming: LibraryRowMotion.missing(output.ids, from: current.ids),
+                               anchoring: viewState.selection)
             }
         }
         // The preview-text editor stays pinned below the font list area, in
@@ -1626,11 +1644,409 @@ private extension View {
     }
 }
 
-extension Transaction {
-    /// Marks the library update whose row insertions and removals animate.
-    @Entry var animatesLibraryRows = false
+/// How the list moves when a filter — narrowing to or widening from a
+/// category, activation, or the preview text's coverage — hides or shows
+/// fonts. The whole
+/// change runs in Core Animation on one clock, from the moment the list
+/// takes its new rows: the rows that go fade where they were, the rows that
+/// stay slide to their new places, and the rows that come fade in once the
+/// gaps for them have opened. Nothing is redrawn or laid out while it runs.
+enum LibraryRowMotion {
+    /// How long a going row takes to fade, and the delay from one to the
+    /// next down the list, for at most `maxSteps` rows.
+    static let fadeOut = 0.22
+    static let stagger = 0.025
+    static let maxSteps = 8
+    /// When the staying rows start to slide, if any row in view goes.
+    static let slideStart = 0.14
+    static let slideDuration = 0.7
+    static let slideTiming = CAMediaTimingFunction(controlPoints: 0.7, 0, 0, 1)
+    /// How far into the slide the coming rows start to fade in, and how long
+    /// they take.
+    static let fadeInAt = 0.55
+    static let fadeIn = 0.3
+
+    /// A new order: the old rows fade this fast, and after `reorderDelay`
+    /// each row in view rises `reorderRise` points into place, starting
+    /// `reorderStagger` after the one above, for at most `reorderMaxSteps`.
+    static let reorderFadeOut = 0.15
+    static let reorderDelay = 0.06
+    static let reorderRise: CGFloat = 28
+    static let reorderRiseDuration = 0.45
+    static let reorderStagger = 0.035
+    static let reorderMaxSteps = 14
+
+    static func delay(step: Int) -> Double { Double(min(step, maxSteps)) * stagger }
+
+    /// The ids among `ids` that are not in `others`.
+    static func missing(_ ids: [FontFamily.ID], from others: [FontFamily.ID]) -> Set<FontFamily.ID> {
+        Set(ids).subtracting(others)
+    }
 }
 
+/// Moves the list's rows when a filter changes. See `LibraryRowMotion`.
+///
+/// The motion is played on pictures of the rows, over the table, while the
+/// table itself stays hidden: the table re-lays and re-makes its row views
+/// as rows come and go, which would undo motion set on them. When the motion
+/// ends, the pictures are where the table draws its rows, and the table
+/// shows again.
+@MainActor
+final class LibraryRowMotionState {
+    /// The list's table, found by `LibraryTableProbe`.
+    weak var table: NSTableView?
+    private var stage: NSView?
+    private var generation = 0
+
+    /// Where the table's rows were drawn before a change, measured from the
+    /// top of the view: the rows in view and a few screens around it, with a
+    /// picture of each row in view. Farther rows keep only their order, and
+    /// whether they were above or below.
+    struct RowPlaces {
+        var y: [FontFamily.ID: CGFloat] = [:]
+        var pictures: [FontFamily.ID: (image: CGImage, frame: NSRect, family: FontFamily.ID)] = [:]
+        var above: Set<FontFamily.ID> = []
+        var height: CGFloat = 0
+    }
+
+    /// `rows` are the table's rows, in order.
+    func rowPlaces(_ rows: [FontLibraryRow]) -> RowPlaces {
+        finish()
+        guard let table, table.numberOfRows == rows.count else { return RowPlaces() }
+        let visible = table.visibleRect
+        let range = table.rows(in: visible.insetBy(dx: 0, dy: -visible.height * 4))
+        var places = RowPlaces(height: visible.height)
+        places.above = Set(rows[..<min(range.location, rows.count)].lazy.map(\.id))
+        for index in range.location..<min(NSMaxRange(range), rows.count) {
+            let row = rows[index]
+            let frame = table.rect(ofRow: index).offsetBy(dx: -visible.minX, dy: -visible.minY)
+            places.y[row.id] = frame.minY
+            guard frame.maxY > 0, frame.minY < visible.height,
+                  let image = picture(ofRow: index, in: table) else { continue }
+            places.pictures[row.id] = (image, frame, row.family.id)
+        }
+        return places
+    }
+
+    private func picture(ofRow index: Int, in table: NSTableView) -> CGImage? {
+        guard let view = table.rowView(atRow: index, makeIfNecessary: true) else { return nil }
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        return bitmap.cgImage
+    }
+
+    /// Scrolls so the anchor row is as far from the top of the view as it
+    /// was: a selected row in view, or else the topmost row in view, that
+    /// stays. Rows coming or going above it then no longer push it away.
+    private func keepInView(_ rows: [FontLibraryRow], from places: RowPlaces, going: Set<FontFamily.ID>,
+                            anchoring: Set<FontFamily.ID>, onlyAnchoring: Bool, in scroll: NSScrollView) {
+        guard let table else { return }
+        let staying = places.pictures
+            .filter { !going.contains($0.value.family) && $0.value.frame.minY >= 0 }
+            .sorted { $0.value.frame.minY < $1.value.frame.minY }
+        guard let anchor = staying.first(where: { anchoring.contains($0.key) }) ?? (onlyAnchoring ? nil : staying.first),
+              let index = rows.firstIndex(where: { $0.id == anchor.key }) else { return }
+        // Rows the table has not drawn have estimated heights, which become
+        // exact once scrolling brings them in and moves the anchor again; a
+        // few rounds settle it.
+        let clip = scroll.contentView
+        for _ in 0..<4 {
+            var bounds = clip.bounds
+            bounds.origin.y += table.rect(ofRow: index).minY - table.visibleRect.minY - anchor.value.frame.minY
+            let origin = clip.constrainBoundsRect(bounds).origin
+            guard abs(origin.y - clip.bounds.origin.y) > 0.5 else { return }
+            clip.scroll(to: origin)
+            scroll.reflectScrolledClipView(clip)
+            table.window?.layoutIfNeeded()
+        }
+    }
+
+    /// Ends the motion at once and shows the table.
+    func finish() {
+        stage?.removeFromSuperview()
+        stage = nil
+        table?.alphaValue = 1
+    }
+
+    /// Lays the table out with its new `rows` at once, then plays the change
+    /// from `places`, where the old rows were drawn. The view keeps following
+    /// the fonts being looked at: a row in view that stays, one of
+    /// `anchoring` if it can, is kept where it was on screen.
+    func play(_ rows: [FontLibraryRow], from places: RowPlaces,
+              going: Set<FontFamily.ID>, coming: Set<FontFamily.ID>,
+              anchoring: Set<FontFamily.ID> = []) {
+        generation += 1
+        guard let table, !places.y.isEmpty, let window = table.window,
+              let scroll = table.enclosingScrollView else { return }
+        window.layoutIfNeeded()
+        guard table.numberOfRows == rows.count else { return }
+        keepInView(rows, from: places, going: going, anchoring: anchoring, onlyAnchoring: false, in: scroll)
+
+        let visible = table.visibleRect
+        let stage = LibraryMotionStage(frame: scroll.contentView.frame)
+        stage.wantsLayer = true
+        scroll.addSubview(stage)
+        self.stage = stage
+        guard let host = stage.layer else { return finish() }
+        host.masksToBounds = true
+
+        let now = CACurrentMediaTime()
+        let anyGoing = places.pictures.values.contains { going.contains($0.family) }
+        let slideBegin = now + (anyGoing ? LibraryRowMotion.slideStart : 0)
+
+        func sprite(_ image: CGImage, at frame: NSRect) -> CALayer {
+            let layer = CALayer()
+            layer.contents = image
+            layer.contentsScale = window.backingScaleFactor
+            layer.frame = frame
+            host.addSublayer(layer)
+            return layer
+        }
+        // y counts downward from the top of the view. Until the slide
+        // begins, the picture holds where it starts.
+        func slide(_ layer: CALayer, by shift: CGFloat, to end: CGFloat = 0) {
+            let slide = CABasicAnimation(keyPath: "transform.translation.y")
+            slide.fromValue = end - shift
+            slide.toValue = end
+            slide.beginTime = slideBegin
+            slide.duration = LibraryRowMotion.slideDuration
+            slide.timingFunction = LibraryRowMotion.slideTiming
+            slide.fillMode = .backwards
+            layer.add(slide, forKey: "libraryMotion")
+        }
+
+        // Every row that stays moves by its shift, cut to at most the view's
+        // height plus two rows: rows in view before and after move all the
+        // way, and one from far off comes in from just past the edge instead
+        // of flying across screens. Rows keep their order, and the two rows'
+        // margin keeps a cut row clear of an uncut one beside it, so no row
+        // overlaps another at any point of the slide.
+        let range = table.rows(in: visible)
+        let tallest = (range.location..<min(NSMaxRange(range), rows.count))
+            .map { table.rect(ofRow: $0).height }.max() ?? 0
+        let reach = visible.height + 2 * max(tallest, places.pictures.values.map(\.frame.height).max() ?? 0)
+        func cut(_ shift: CGFloat) -> CGFloat { max(-reach, min(reach, shift)) }
+
+        var drawn: Set<FontFamily.ID> = []
+        var arrivals: [CALayer] = []
+        var slides = false
+        for index in range.location..<min(NSMaxRange(range), rows.count) {
+            let row = rows[index]
+            drawn.insert(row.id)
+            let frame = table.rect(ofRow: index).offsetBy(dx: -visible.minX, dy: -visible.minY)
+            guard let image = picture(ofRow: index, in: table) else { continue }
+            let layer = sprite(image, at: frame)
+            if coming.contains(row.family.id) {
+                arrivals.append(layer)
+                continue
+            }
+            let shift = places.y[row.id].map { frame.minY - $0 }
+                ?? (places.above.contains(row.id) ? reach : -reach)
+            let travel = cut(shift)
+            guard abs(travel) > 0.5 else { continue }
+            slide(layer, by: travel)
+            slides = true
+        }
+
+        // The rows that were in view and are not drawn now.
+        let index = Dictionary(rows.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var step = 0
+        for (id, old) in places.pictures.sorted(by: { $0.value.frame.minY < $1.value.frame.minY }) {
+            if going.contains(old.family) {
+                // Fades where it was, in a wave down the list.
+                let layer = sprite(old.image, at: old.frame)
+                layer.opacity = 0
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 1
+                fade.toValue = 0
+                fade.beginTime = now + LibraryRowMotion.delay(step: step)
+                fade.duration = LibraryRowMotion.fadeOut
+                fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                fade.fillMode = .backwards
+                layer.add(fade, forKey: "libraryMotion")
+                step += 1
+            } else if !drawn.contains(id), let new = index[id] {
+                // Pushed out of view: slides with the others past the edge.
+                let travel = cut(table.rect(ofRow: new).minY - visible.minY - old.frame.minY)
+                let layer = sprite(old.image, at: old.frame)
+                layer.transform = CATransform3DMakeTranslation(0, travel, 0)
+                slide(layer, by: travel, to: travel)
+                slides = true
+            }
+        }
+
+        // The coming rows fade in, rising a little, once their gaps open.
+        let fadeInBegin = slideBegin + (slides ? LibraryRowMotion.slideDuration * LibraryRowMotion.fadeInAt : 0)
+        for (step, layer) in arrivals.enumerated() {
+            let rise = CABasicAnimation(keyPath: "transform.translation.y")
+            rise.fromValue = 8
+            rise.toValue = 0
+            let show = CABasicAnimation(keyPath: "opacity")
+            show.fromValue = 0
+            show.toValue = 1
+            let group = CAAnimationGroup()
+            group.animations = [rise, show]
+            group.beginTime = fadeInBegin + LibraryRowMotion.delay(step: step)
+            group.duration = LibraryRowMotion.fadeIn
+            group.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
+            group.fillMode = .backwards
+            layer.add(group, forKey: "libraryMotion")
+        }
+
+        table.alphaValue = 0
+        let end = max(
+            slides ? slideBegin - now + LibraryRowMotion.slideDuration : 0,
+            LibraryRowMotion.fadeOut + LibraryRowMotion.delay(step: step),
+            arrivals.isEmpty ? 0 : fadeInBegin - now + LibraryRowMotion.fadeIn
+                + LibraryRowMotion.delay(step: arrivals.count - 1)
+        )
+        let current = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + end) { [weak self] in
+            guard let self, generation == current else { return }
+            finish()
+        }
+    }
+
+    /// For a new list — a new order, or another category: the old rows
+    /// fade, and the rows in view rise in from below one after another, top
+    /// to bottom. A selected row in view that is still listed keeps its
+    /// place on screen.
+    func reveal(_ rows: [FontLibraryRow], from places: RowPlaces, anchoring: Set<FontFamily.ID> = []) {
+        generation += 1
+        guard let table, let window = table.window, let scroll = table.enclosingScrollView else { return }
+        window.layoutIfNeeded()
+        guard table.numberOfRows == rows.count else { return }
+        keepInView(rows, from: places, going: [], anchoring: anchoring, onlyAnchoring: true, in: scroll)
+
+        let visible = table.visibleRect
+        let stage = LibraryMotionStage(frame: scroll.contentView.frame)
+        stage.wantsLayer = true
+        scroll.addSubview(stage)
+        self.stage = stage
+        guard let host = stage.layer else { return finish() }
+        host.masksToBounds = true
+        let now = CACurrentMediaTime()
+
+        func sprite(_ image: CGImage, at frame: NSRect) -> CALayer {
+            let layer = CALayer()
+            layer.contents = image
+            layer.contentsScale = window.backingScaleFactor
+            layer.frame = frame
+            host.addSublayer(layer)
+            return layer
+        }
+
+        for old in places.pictures.values {
+            let layer = sprite(old.image, at: old.frame)
+            layer.opacity = 0
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1
+            fade.toValue = 0
+            fade.duration = LibraryRowMotion.reorderFadeOut
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(fade, forKey: "libraryMotion")
+        }
+
+        let range = table.rows(in: visible)
+        var step = 0
+        for index in range.location..<min(NSMaxRange(range), rows.count) {
+            guard let image = picture(ofRow: index, in: table) else { continue }
+            let frame = table.rect(ofRow: index).offsetBy(dx: -visible.minX, dy: -visible.minY)
+            let layer = sprite(image, at: frame)
+            let rise = CABasicAnimation(keyPath: "transform.translation.y")
+            rise.fromValue = LibraryRowMotion.reorderRise
+            rise.toValue = 0
+            let show = CABasicAnimation(keyPath: "opacity")
+            show.fromValue = 0
+            show.toValue = 1
+            let group = CAAnimationGroup()
+            group.animations = [rise, show]
+            group.beginTime = now + LibraryRowMotion.reorderDelay
+                + Double(min(step, LibraryRowMotion.reorderMaxSteps)) * LibraryRowMotion.reorderStagger
+            group.duration = LibraryRowMotion.reorderRiseDuration
+            group.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
+            group.fillMode = .backwards
+            layer.add(group, forKey: "libraryMotion")
+            step += 1
+        }
+
+        table.alphaValue = 0
+        let end = LibraryRowMotion.reorderDelay + LibraryRowMotion.reorderRiseDuration
+            + Double(min(max(step - 1, 0), LibraryRowMotion.reorderMaxSteps)) * LibraryRowMotion.reorderStagger
+        let current = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + end) { [weak self] in
+            guard let self, generation == current else { return }
+            finish()
+        }
+    }
+}
+
+/// The view the row pictures move on, over the list; y counts downward and
+/// clicks pass through to the list.
+final class LibraryMotionStage: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Finds the list's table among the views around the list.
+struct LibraryTableProbe: NSViewRepresentable {
+    let state: LibraryRowMotionState
+
+    func makeNSView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.state = state
+        return probe
+    }
+
+    func updateNSView(_ probe: Probe, context: Context) {
+        probe.state = state
+        probe.find()
+    }
+
+    final class Probe: NSView {
+        weak var state: LibraryRowMotionState?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            find()
+        }
+
+        override func layout() {
+            super.layout()
+            find()
+        }
+
+        /// The table whose scroll view covers the middle of the probe, which
+        /// sits behind the list. The list's scroll view spans the window,
+        /// under the sidebar too; the sidebar's own table does not reach
+        /// the list's middle.
+        func find() {
+            guard let state, let window, frame.width > 0 else { return }
+            let area = convert(bounds, to: nil)
+            let middle = NSPoint(x: area.midX, y: area.midY)
+            if let table = state.table, table.window === window,
+               let scroll = table.enclosingScrollView,
+               scroll.convert(scroll.bounds, to: nil).contains(middle) { return }
+            guard let content = window.contentView else { return }
+            var pending = [content]
+            while let view = pending.popLast() {
+                if let table = view as? NSTableView, let scroll = table.enclosingScrollView {
+                    if scroll.convert(scroll.bounds, to: nil).contains(middle) {
+                        state.table = table
+                        return
+                    }
+                }
+                pending.append(contentsOf: view.subviews)
+            }
+        }
+    }
+}
+
+/// Fades and blurs a row out, or brings it into focus. List cells update
+/// with animations disabled, so a fading row works out each frame from the
+/// time; every other row keeps its clock paused. The structure stays the
+/// same either way, so a row starting to fade keeps its drawn content.
 extension EnvironmentValues {
     /// The ring AppKit draws around a right-clicked list row; `nil` keeps
     /// the system's accent-colored one.
@@ -2803,23 +3219,11 @@ private struct ComparisonView: View {
         .frame(minWidth: 780, idealWidth: 880, minHeight: 480, idealHeight: 640)
     }
 
-    /// One floating row of glass controls in three groups: the title, the
-    /// specimen settings (sample text and size), and the actions (+ and Done).
+    /// One floating row of glass controls in two groups: the specimen
+    /// settings (sample text and size) and the actions (+ and Done).
     private var header: some View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(String(localized: "Compare"))
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(verbatim: "\(items.count)")
-                        .font(.system(size: 12))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 36)
-                .glassEffect(.regular, in: .capsule)
-
                 TextField(String(localized: "Sample text"), text: $previewText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))

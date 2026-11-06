@@ -13,6 +13,13 @@ nonisolated enum FontLibraryRow: Identifiable, Sendable {
         return false
     }
 
+    /// The family the row belongs to: itself, or the family of a style row.
+    var family: FontFamily {
+        switch self {
+        case .family(let family), .style(let family, _, _): family
+        }
+    }
+
     var id: FontFamily.ID {
         switch self {
         case .family(let family): family.id

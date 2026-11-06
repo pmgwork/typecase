@@ -38,10 +38,14 @@ final class LibraryViewState {
     var category: FontCategory?
     var activationFilter: ActivationFilter = .all
     var sortOrder: LibrarySortOrder = .name
-    var previewText = ""
+    var previewText = "" { didSet { syncListPreviewText() } }
+    /// The text the list's rows draw. It follows `previewText` once the list
+    /// shows the fonts that can draw it, so the fonts the new text hides keep
+    /// the text they drew as they go, and rows and list change together.
+    private(set) var listPreviewText = ""
     private(set) var coverageRevision = 0
 
-    private(set) var presentedRequest: LibraryFilterRequest?
+    private(set) var presentedRequest: LibraryFilterRequest? { didSet { syncListPreviewText() } }
     private(set) var presentedOutput: FilterOutput?
     @ObservationIgnored private var preparationSequence: UInt64 = 0
     @ObservationIgnored private var preparedResults = BoundedCache<LibraryFilterRequest, FilterOutput>(countLimit: 8, costLimit: 50_000)
@@ -101,10 +105,12 @@ final class LibraryViewState {
     /// The first turn only paints the sidebar/loading cover. Even cached
     /// results are installed on the next frame so native list creation cannot
     /// delay that feedback. No artificial minimum loading duration is imposed.
+    /// `install` receives the output about to be shown, with the closure that
+    /// shows it.
     func prepare(
         _ request: LibraryFilterRequest,
         snapshot: () -> LibraryFilterSnapshot,
-        install: (() -> Void) -> Void = { $0() }
+        install: (FilterOutput, () -> Void) -> Void = { $1() }
     ) async {
         guard !Task.isCancelled else { return }
         preparationSequence &+= 1
@@ -115,7 +121,7 @@ final class LibraryViewState {
             try Task.checkCancellation()
             guard sequence == preparationSequence else { return }
             if let cached = preparedResults.value(forKey: request) {
-                install {
+                install(cached) {
                     presentedOutput = cached
                     presentedRequest = request
                 }
@@ -136,7 +142,7 @@ final class LibraryViewState {
                                       ids: matches.ids, sectionIsEmpty: matches.sectionIsEmpty,
                                       mixedPairs: matches.mixedPairs)
             preparedResults.insert(output, forKey: request, cost: max(1, output.ids.count))
-            install {
+            install(output) {
                 presentedOutput = output
                 presentedRequest = request
             }
@@ -233,6 +239,12 @@ final class LibraryViewState {
     func cancelCoverage() {
         coverageTask?.cancel()
         coverageTask = nil
+    }
+
+    private func syncListPreviewText() {
+        guard presentedRequest.map({ $0.coverageText == previewCoverageText }) ?? true,
+              listPreviewText != previewText else { return }
+        listPreviewText = previewText
     }
 
     private var previewCoverageText: String {

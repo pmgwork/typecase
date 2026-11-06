@@ -14,11 +14,27 @@ nonisolated struct LibraryFilterRequest: Hashable, Sendable {
     let coverageRevision: Int
     let coverageText: String
 
-    /// Whether the two requests differ only in the preview text's coverage,
-    /// so the same list loses or regains the fonts that cannot draw it.
-    func differsOnlyInCoverage(from other: Self) -> Bool {
+    /// Whether the two requests differ only in what they filter out — the
+    /// category, activation, or preview text's coverage — so the same list,
+    /// in the same order, loses or regains some of its fonts. A search
+    /// changes with every key typed, so its results show at once.
+    /// Whether the request moves from one category to another, which shows
+    /// almost wholly other fonts, rather than narrowing to or widening from
+    /// all of them.
+    func switchesCategory(from other: Self) -> Bool {
+        category != nil && other.category != nil && category != other.category
+    }
+
+    /// Whether the two requests show the same fonts in a different order.
+    func differsOnlyInOrder(from other: Self) -> Bool {
         self != other && query == other.query && selection == other.selection
             && category == other.category && activationFilter == other.activationFilter
+            && catalogRevision == other.catalogRevision && coverageRevision == other.coverageRevision
+            && coverageText == other.coverageText
+    }
+
+    func differsOnlyInFilters(from other: Self) -> Bool {
+        self != other && query == other.query && selection == other.selection
             && sortOrder == other.sortOrder && favoritesFirst == other.favoritesFirst
             && activatedFirst == other.activatedFirst && catalogRevision == other.catalogRevision
     }
