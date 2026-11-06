@@ -526,9 +526,13 @@ private struct SpecimenChromeModifier: ViewModifier {
 
     /// Kept structurally identical with and without a background, like
     /// `SpecimenInkModifier`, so the sidebar and inspector are not rebuilt.
+    /// The content fills the column, so the background covers all of it even
+    /// when the content is smaller, such as the inspector's empty state;
+    /// otherwise the column's translucent material shows around it.
     func body(content: Content) -> some View {
         content
             .scrollContentBackground(background == nil ? .automatic : .hidden)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { (shade ?? .clear).ignoresSafeArea() }
     }
 
