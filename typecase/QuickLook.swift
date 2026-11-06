@@ -198,12 +198,16 @@ final class QuickLookController {
 nonisolated struct PeekTuning: Sendable {
     /// Seconds the spring takes to cover most of the way. Slower than iOS's
     /// app open (0.24): quicker, the bend is over before it can be seen.
-    var response = 0.36
+    var response = 0.3
     /// Below 1, the card overshoots and settles, like Arc's peek; 0.74
     /// overshoots by about 3%, a light bounce.
     var damping = 0.74
     /// 0 grows the card evenly; 1 bends it like a genie toward the row.
     var genie = 1.0
+    /// The bend left for a row at the panel's far edge, relative to a linear
+    /// one. Rows near the middle bend about as before; the bend eases off
+    /// toward the edges, where a full bend stretches the card too far.
+    var edgeBend = 0.4
     /// The card's height at the row, relative to the row's height. The
     /// card keeps the panel's proportions at the row.
     var sourceScale = 1.0
@@ -240,9 +244,11 @@ private struct PeekView: View {
     /// Signed bend: how far the row sits from the panel's vertical middle,
     /// toward the bottom when positive. A row in the middle grows evenly.
     private var bend: Double {
-        let offset = (source.midY - target.midY) / (target.height / 2)
-        let clamped = min(1, max(-1, offset)) * tuning.genie
-        return clamped >= 0 ? clamped : 0.75 * clamped
+        let offset = min(1, max(-1, (source.midY - target.midY) / (target.height / 2)))
+        // m(1 - (1 - edgeBend)m): about linear near the middle, edgeBend at the edge.
+        let magnitude = abs(offset) * (1 - (1 - tuning.edgeBend) * abs(offset))
+        let eased = (offset < 0 ? -magnitude : magnitude) * tuning.genie
+        return eased >= 0 ? eased : 0.75 * eased
     }
 
     /// When the slowest row is within 0.1% of rest.
