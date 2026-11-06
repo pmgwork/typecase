@@ -196,12 +196,24 @@ final class QuickLookController {
 
 /// The peek's spring.
 nonisolated struct PeekTuning: Sendable {
-    /// Seconds the spring takes to cover most of the way. Slower than iOS's
-    /// app open (0.24): quicker, the bend is over before it can be seen.
+    /// Seconds the spring takes to cover most of the way, closing and
+    /// opening. Slower than iOS's app open (0.24): quicker, the bend is over
+    /// before it can be seen. Opening takes a little longer, so the card is
+    /// seen growing out of the row rather than popping up.
     var response = 0.3
+    var openResponse = 0.36
     /// Below 1, the card overshoots and settles, like Arc's peek; 0.74
-    /// overshoots by about 3%, a light bounce.
+    /// overshoots by about 3%, a light bounce. Opening barely overshoots
+    /// (0.86, about 0.5%), so the card stops cleanly instead of drifting
+    /// into place.
     var damping = 0.74
+    var openDamping = 0.86
+    /// How much slower the row beside the source is than the base response,
+    /// and the far row faster (`spread` in Peek.metal): 0.6 spreads them
+    /// from 0.4× to 1.6×. Opening spreads them less, so the far edge does
+    /// not arrive at once while the near one trails behind.
+    var spread = 0.6
+    var openSpread = 0.3
     /// 0 grows the card evenly; 1 bends it like a genie toward the row.
     var genie = 1.0
     /// The bend left for a row at the panel's far edge, relative to a linear
@@ -251,14 +263,19 @@ private struct PeekView: View {
         return eased >= 0 ? eased : 0.75 * eased
     }
 
+    private var response: Double { appearing ? tuning.openResponse : tuning.response }
+    private var damping: Double { appearing ? tuning.openDamping : tuning.damping }
+    private var spread: Double { appearing ? tuning.openSpread : tuning.spread }
+
+    /// The response of the slowest row, the one beside the source.
+    private var slowestResponse: Double { response * (1 + spread * abs(bend)) }
+
     /// When the slowest row is within 0.1% of rest.
     private var duration: Double {
-        // The slowest row: `spread` in Peek.metal.
-        let response = tuning.response * (1 + 0.6 * abs(bend))
-        let w = 2 * Double.pi / response
+        let w = 2 * Double.pi / slowestResponse
         // Critically damped: about 1.47 responses. Underdamped: the
         // envelope's decay, e^(-ζωt) = 0.001.
-        return tuning.damping >= 1 ? response * 1.47 : 6.9 / (tuning.damping * w)
+        return damping >= 1 ? slowestResponse * 1.47 : 6.9 / (damping * w)
     }
 
     var body: some View {
@@ -271,9 +288,10 @@ private struct PeekView: View {
                         .float(time),
                         .float4(paddedTarget.minX, paddedTarget.minY, paddedTarget.width, paddedTarget.height),
                         .float4(paddedSource.minX, paddedSource.minY, paddedSource.width, paddedSource.height),
-                        .float(tuning.response),
-                        .float(tuning.damping),
+                        .float(response),
+                        .float(damping),
                         .float(appearing ? bend : -bend),
+                        .float(spread),
                         .float(appearing ? 1 : 0)
                     ),
                     maxSampleOffset: CGSize(width: max(paddedTarget.maxX, source.maxX),
@@ -319,7 +337,7 @@ private struct PeekView: View {
     private func opacity(at time: Double) -> Double {
         guard !appearing else { return 1 }
         // The slowest row decides: the fade waits until it too is 60% home.
-        let w = 2 * Double.pi / (tuning.response * (1 + 0.6 * abs(bend)))
+        let w = 2 * Double.pi / slowestResponse
         let slowest = 1 - (1 + w * time) * exp(-w * time)
         let left = min(1, max(0, (1 - slowest) / 0.4))
         return left * left * (3 - 2 * left)
