@@ -56,7 +56,8 @@ final class QuickLookController {
         )
         // A borderless panel draws no frame, so the content clips itself to
         // the rounded shape and the shadow follows it.
-        let hosting = NSHostingView(rootView: QuickLookView(catalog: catalog, viewState: viewState, controller: self)
+        let hosting = NSHostingView(rootView: QuickLookView(catalog: catalog, viewState: viewState, controller: self,
+                                                            previewSize: settings.previewSize)
             .environment(settings)
             .environment(chrome))
         hosting.wantsLayer = true
@@ -256,6 +257,12 @@ final class QuickLookController {
     }
 
     var fillsScreen: Bool { restoredFrame != nil }
+
+    /// Gives the keyboard back to the library once the bar's field is done,
+    /// so Space and the arrow keys reach the list again.
+    func returnKeyboard() {
+        library?.makeKey()
+    }
 }
 
 /// The peek's spring.
@@ -575,8 +582,8 @@ private struct PeekView: View {
     }
 }
 
-/// A floating, borderless panel above the library. It never becomes key, so
-/// Space and the arrow keys keep reaching the font list.
+/// A floating, borderless panel above the library. It becomes key only for
+/// typing in its bar, so Space and the arrow keys keep reaching the font list.
 private final class QuickLookPanel: NSPanel {
     override init(
         contentRect: NSRect,
@@ -592,14 +599,18 @@ private final class QuickLookPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = true
         isMovableByWindowBackground = true
+        becomesKeyOnlyIfNeeded = true
         // The controller zooms the panel in and out itself.
         animationBehavior = .none
     }
 
-    override var canBecomeKey: Bool { false }
+    /// Only the bar's text fields take the keyboard (`becomesKeyOnlyIfNeeded`);
+    /// committing or cancelling them hands it back to the list.
+    override var canBecomeKey: Bool { true }
 }
 
-/// The panel's content: the first selected font's specimen page, in the
+/// The panel's content: the selected font's specimen page (or, with several
+/// selected, their text one under another to compare), in the
 /// list's preview text, variable-axis values, and specimen colors, under a
 /// bar laid out like Finder's Quick Look: close and fill-screen buttons on
 /// the left, the font's name, and Show in Finder on the right.
@@ -613,30 +624,46 @@ private struct QuickLookView: View {
     /// The style chosen in the bar for a selected family row. It belongs to
     /// the panel, not the library, and resets when the selection moves.
     @State private var chosenFaceID: FontFace.ID?
+    /// The same choice for each family row of a comparison, by row.
+    @State private var chosenComparisonFaceIDs: [String: FontFace.ID] = [:]
+    /// The panel's own sample text and comparison size: they start from the
+    /// library's but never write back, as in the comparison sheet. The single
+    /// page keeps its fixed sizes.
+    @State private var sampleText: String
+    @State private var comparisonSize: Double
+    @FocusState private var sampleTextFocused: Bool
 
-    /// The first selected row in list order: a family shows its preview
-    /// style, and a style row shows its own face.
-    private var selected: (family: FontFamily, face: FontFace?)? {
-        viewState.selectedComparisonFaces(catalog: catalog).first
+    init(catalog: FontCatalog, viewState: LibraryViewState, controller: QuickLookController, previewSize: Double) {
+        self.catalog = catalog
+        self.viewState = viewState
+        self.controller = controller
+        _sampleText = State(initialValue: viewState.previewText)
+        _comparisonSize = State(initialValue: previewSize)
     }
 
     var body: some View {
-        let selected = selected
+        // In list order: a family shows its preview style, and a style row
+        // shows its own face. One row gets the specimen page; several are
+        // set one under another to compare.
+        let entries = viewState.selectedComparisonFaces(catalog: catalog)
+        let selected = entries.first
         let family = selected?.family
         let face = selected?.face
             ?? family?.faces.first { $0.id == chosenFaceID }
             ?? family?.previewFace
         Group {
-            if let family, let face {
+            if entries.count > 1 {
+                comparison(entries)
+            } else if let family, let face {
                 ScrollView {
                     SpecimenPage(
                         face: face,
-                        text: settings.effectivePreviewText(for: family, entered: viewState.previewText),
+                        text: settings.effectivePreviewText(for: family, entered: sampleText),
                         variations: settings.variationValues(for: face),
                         textColor: textColor
                     )
                     // Clears the bar above.
-                    .padding(.top, 44)
+                    .padding(.top, Self.barHeight)
                     // The specimen scrolls under the bar and blurs more the
                     // nearer it gets to the top edge, so the bar stays legible.
                     .progressiveTopBlur(from: .scrollView, height: Self.blurHeight)
@@ -671,7 +698,159 @@ private struct QuickLookView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(canvasColor)
         .specimenColorScheme(for: settings.previewBackgroundColor)
-        .onChange(of: viewState.selection) { chosenFaceID = nil }
+        // The field's text and the slider take the specimen's ink, as in the
+        // comparison sheet, instead of white and the system accent.
+        .specimenInk(for: settings.previewTextColor)
+        .onChange(of: viewState.selection) {
+            chosenFaceID = nil
+            chosenComparisonFaceIDs = [:]
+        }
+    }
+
+    // MARK: - Comparison
+
+    /// Several selected rows: each one's text set large, one under another,
+    /// so they can be compared at a glance, as the comparison sheet does.
+    private func comparison(_ entries: [(family: FontFamily, face: FontFace?)]) -> some View {
+        let rows = entries.map { entry in
+            let key = Self.comparisonKey(family: entry.family, face: entry.face)
+            let face = entry.face
+                ?? entry.family.faces.first { $0.id == chosenComparisonFaceIDs[key] }
+                ?? entry.family.previewFace
+            return (key: key, family: entry.family, face: face, choosesStyle: entry.face == nil)
+        }
+        let urls = rows.compactMap { $0.face?.fileURL }
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.element.key) { index, row in
+                    if index > 0 {
+                        Rectangle()
+                            .fill(textColor.opacity(0.12))
+                            .frame(height: 1)
+                    }
+                    if let face = row.face {
+                        comparisonRow(key: row.key, family: row.family, face: face, choosesStyle: row.choosesStyle)
+                    }
+                }
+            }
+            // The comparison sheet's insets, below the bar.
+            .padding(.horizontal, 28)
+            .padding(.top, Self.barHeight)
+            .padding(.bottom, 12)
+            .progressiveTopBlur(from: .scrollView, height: Self.blurHeight)
+        }
+        .scrollEdgeEffectHidden(true, for: .top)
+        .overlay(alignment: .top) {
+            LinearGradient(
+                colors: [canvasColor.opacity(0.55), canvasColor.opacity(0)],
+                startPoint: .top, endPoint: .bottom
+            )
+            .frame(height: Self.blurHeight)
+            .allowsHitTesting(false)
+        }
+        .overlay(alignment: .top) {
+            comparisonBar(count: rows.count, urls: urls)
+        }
+    }
+
+    private static func comparisonKey(family: FontFamily, face: FontFace?) -> String {
+        face.map { StyleSelectionID.make(familyID: family.id, face: $0) } ?? family.id
+    }
+
+    /// Laid out as a row of the comparison sheet: the name and style small
+    /// above the specimen, in the list's preview size.
+    private func comparisonRow(key: String, family: FontFamily, face: FontFace, choosesStyle: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            // Centered: a Menu reports no text baseline.
+            HStack(alignment: .center, spacing: 2) {
+                Text(family.name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(textColor.opacity(0.75))
+                    .lineLimit(1)
+                if choosesStyle && family.faces.count > 1 {
+                    comparisonStyleMenu(family: family, face: face) { chosenComparisonFaceIDs[key] = $0 }
+                } else {
+                    ComparisonStyleLabel(style: face.styleName, inkColor: textColor, showsChevron: false)
+                }
+            }
+            FontPreviewText(
+                text: settings.effectivePreviewText(for: family, entered: sampleText),
+                postScriptName: face.postScriptName,
+                fileURL: face.fileURL,
+                size: comparisonSize,
+                lines: 2,
+                variations: settings.variationValues(for: face),
+                textColor: textColor,
+                fixedHeight: false,
+                fillsWidth: true
+            )
+        }
+        .padding(.vertical, 18)
+    }
+
+    private func comparisonStyleMenu(family: FontFamily, face: FontFace,
+                                     choose: @escaping (FontFace.ID) -> Void) -> some View {
+        let faces = family.faces.sorted {
+            $0.weight != $1.weight
+                ? $0.weight < $1.weight
+                : $0.styleName.localizedStandardCompare($1.styleName) == .orderedAscending
+        }
+        return Menu {
+            ForEach(faces) { option in
+                Toggle(isOn: Binding(
+                    get: { option.id == face.id },
+                    set: { if $0 { choose(option.id) } }
+                )) {
+                    Text(option.styleName)
+                }
+            }
+        } label: {
+            ComparisonStyleLabel(style: face.styleName, inkColor: textColor, showsChevron: true)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(String(localized: "Style"))
+        .accessibilityLabel(String(localized: "Style"))
+    }
+
+    /// The comparison's bar, with the number of fonts for a title and Show
+    /// in Finder selecting every file at once.
+    private func comparisonBar(count: Int, urls: [URL]) -> some View {
+        HStack(spacing: 10) {
+            barButton(String(localized: "Close"), systemImage: "xmark", order: 0) {
+                controller.close()
+            }
+            barButton(
+                fillsScreen ? String(localized: "Restore Size") : String(localized: "Fill Screen"),
+                systemImage: fillsScreen
+                    ? "arrow.down.right.and.arrow.up.left"
+                    : "arrow.up.left.and.arrow.down.right",
+                order: 1
+            ) {
+                controller.toggleFillScreen()
+                fillsScreen = controller.fillsScreen
+            }
+
+            Text(String(localized: "\(count) fonts"))
+                .lineLimit(1)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(textColor.opacity(0.6))
+                .padding(.leading, 6)
+
+            Spacer(minLength: 8)
+
+            specimenControls(size: $comparisonSize)
+
+            if !urls.isEmpty {
+                barButton(String(localized: "Show in Finder"), systemImage: "folder", order: 4) {
+                    NSWorkspace.shared.activateFileViewerSelecting(urls)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
     }
 
     private var textColor: Color {
@@ -682,9 +861,46 @@ private struct QuickLookView: View {
         settings.previewBackgroundColor ?? Color(nsColor: .windowBackgroundColor)
     }
 
-    /// How far down the progressive blur reaches: through the bar's 44 pt,
-    /// then fading out below it.
-    static let blurHeight: CGFloat = 80
+    /// What the page leaves clear for the bar: its 12 pt inset, the 36 pt
+    /// controls, and a little room below.
+    static let barHeight: CGFloat = 56
+
+    /// How far down the progressive blur reaches: through the bar, then
+    /// fading out below it.
+    static let blurHeight: CGFloat = 92
+
+    /// The sample text, and for a comparison the size, as in the comparison
+    /// sheet's header. Return or Escape in the field hands the keyboard back
+    /// to the list.
+    private func specimenControls(size: Binding<Double>? = nil) -> some View {
+        HStack(spacing: 10) {
+            TextField(String(localized: "Sample text"), text: $sampleText,
+                      prompt: Text(String(localized: "Sample text")).foregroundStyle(.tertiary))
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .focused($sampleTextFocused)
+                .onSubmit { finishEditing() }
+                .onExitCommand { finishEditing() }
+                .padding(.horizontal, 14)
+                .frame(minWidth: 100, idealWidth: 260, maxWidth: 320)
+                .frame(height: Self.controlSize)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .popIn(chrome.controlsShown, order: 2, from: 0.9)
+
+            if let size {
+                PreviewSizeControl(size: size)
+                    .popIn(chrome.controlsShown, order: 3, from: 0.9)
+            }
+        }
+    }
+
+    /// The bar's buttons and fields, as tall as the comparison sheet's.
+    static let controlSize: CGFloat = 36
+
+    private func finishEditing() {
+        sampleTextFocused = false
+        controller.returnKeyboard()
+    }
 
     private func bar(family: FontFamily?, face: FontFace?, choosesStyle: Bool) -> some View {
         HStack(spacing: 10) {
@@ -721,8 +937,12 @@ private struct QuickLookView: View {
 
             Spacer(minLength: 8)
 
+            if face != nil {
+                specimenControls()
+            }
+
             if let url = face?.fileURL {
-                barButton(String(localized: "Show in Finder"), systemImage: "folder", order: 2) {
+                barButton(String(localized: "Show in Finder"), systemImage: "folder", order: 4) {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
             }
@@ -764,30 +984,37 @@ private struct QuickLookView: View {
                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 11, weight: .semibold))
-                .frame(width: 26, height: 26)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: Self.controlSize, height: Self.controlSize)
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: .circle)
         .help(title)
         .accessibilityLabel(title)
-        // Pops in from 40%, as Dia's peek controls do, 50 ms apart.
-        .scaleEffect(chrome.controlsShown ? 1 : 0.4)
-        .opacity(chrome.controlsShown ? 1 : 0)
-        .animation(
-            chrome.controlsShown
-                ? .spring(duration: 0.32, bounce: 0.3).delay(Double(order) * 0.05)
-                : nil,
-            value: chrome.controlsShown
-        )
+        // Pops in from 40%, as Dia's peek controls do.
+        .popIn(chrome.controlsShown, order: order, from: 0.4)
+    }
+}
+
+private extension View {
+    /// The bar's entrance once the panel lands: each control springs up from
+    /// `scale`, 50 ms after the one before. Wide controls start nearer full
+    /// size, since a capsule shrunk to 40% reads as a different shape.
+    func popIn(_ shown: Bool, order: Int, from scale: CGFloat) -> some View {
+        scaleEffect(shown ? 1 : scale)
+            .opacity(shown ? 1 : 0)
+            .animation(
+                shown ? .spring(duration: 0.32, bounce: 0.3).delay(Double(order) * 0.05) : nil,
+                value: shown
+            )
     }
 }
 
 /// The specimen page: the text set large, then the same text in one line at
 /// each size of the waterfall.
 private struct SpecimenPage: View {
-    static let specimenSize: CGFloat = 72
+    static let specimenSize: CGFloat = 64
     static let waterfallSizes: [CGFloat] = [12, 18, 24, 36, 48, 72]
 
     let face: FontFace

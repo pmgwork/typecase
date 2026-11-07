@@ -570,6 +570,49 @@ extension View {
     }
 }
 
+/// A bordered text field in the specimen palette. The system field paints
+/// its own near-black or white well, which sits apart from a chosen canvas
+/// color; this one is a faint wash of the ink with a thin rim that thickens
+/// while it has the keyboard. With no chosen background it stays the system
+/// field. Its placeholder takes the ink too when given as a `prompt` styled
+/// `.tertiary`. In a `Form`, wrap it in `LabeledContent` with its label
+/// hidden, or the label is drawn inside the field.
+struct SpecimenTextFieldStyle: TextFieldStyle {
+    func _body(configuration: TextField<_Label>) -> some View {
+        Field(configuration: configuration)
+    }
+
+    private struct Field: View {
+        let configuration: TextField<_Label>
+        @Environment(AppSettings.self) private var settings
+        // Chains with any `focused` binding the caller sets.
+        @FocusState private var focused: Bool
+
+        var body: some View {
+            if settings.previewBackgroundColor == nil {
+                configuration.textFieldStyle(.roundedBorder)
+            } else {
+                let ink = settings.previewTextColor ?? .primary
+                configuration
+                    .textFieldStyle(.plain)
+                    .focused($focused)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(ink.opacity(0.07), in: .rect(cornerRadius: 8, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(ink.opacity(focused ? 0.55 : 0.18), lineWidth: focused ? 2 : 1)
+                    }
+                    .animation(.easeOut(duration: 0.12), value: focused)
+            }
+        }
+    }
+}
+
+extension TextFieldStyle where Self == SpecimenTextFieldStyle {
+    static var specimen: SpecimenTextFieldStyle { SpecimenTextFieldStyle() }
+}
+
 private struct SpecimenInkModifier: ViewModifier {
     let text: Color?
 

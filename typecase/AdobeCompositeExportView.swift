@@ -38,7 +38,11 @@ struct AdobeCompositeExportView: View {
                         Text(verbatim: target.title).tag(target)
                     }
                 }
-                TextField(String(localized: "Composite Font Name"), text: $name)
+                LabeledContent(String(localized: "Composite Font Name")) {
+                    TextField(String(localized: "Composite Font Name"), text: $name)
+                        .labelsHidden()
+                        .textFieldStyle(.specimen)
+                }
             }
             Text(String(localized: "Use 1–29 English letters, digits, or hyphens for the Adobe font name."))
                 .font(.callout)

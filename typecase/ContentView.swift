@@ -1048,8 +1048,9 @@ private struct Sidebar: View {
                 Text(String(localized: "Name"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                TextField(String(localized: "e.g. serif, display, favorites"), text: $newTagName)
-                    .textFieldStyle(.roundedBorder)
+                TextField(String(localized: "Name"), text: $newTagName,
+                          prompt: Text(String(localized: "e.g. serif, display, favorites")).foregroundStyle(.tertiary))
+                    .textFieldStyle(.specimen)
                     .focused($newTagNameFocused)
             }
 
@@ -1225,6 +1226,13 @@ private struct FontLibraryView: View {
     /// The selectable style rows of an expanded family, below its own row.
     private func styleRowView(family: FontFamily, face: FontFace, isLast: Bool) -> some View {
         let id = StyleSelectionID.make(familyID: family.id, face: face)
+        // Neighbouring selected styles join into one veil.
+        let faces = styleRows(of: family)
+        let index = faces.firstIndex { $0.id == face.id }
+        func isSelected(at offset: Int) -> Bool {
+            guard let index, faces.indices.contains(index + offset) else { return false }
+            return viewState.selection.contains(StyleSelectionID.make(familyID: family.id, face: faces[index + offset]))
+        }
         return FontStyleRow(
             family: family,
             face: face,
@@ -1234,6 +1242,8 @@ private struct FontLibraryView: View {
             previewTextColor: settings.previewTextColor,
             isSelected: viewState.selection.contains(id),
             isFamilySelected: viewState.selection.contains(family.id),
+            isPreviousSelected: isSelected(at: -1),
+            isNextSelected: isSelected(at: 1),
             isLast: isLast,
             selectionTint: selectionTint,
             groupVeilColor: groupVeilColor,
@@ -2384,16 +2394,25 @@ private struct SmartFilterForm: View {
             Text(String(localized: "New Smart Filter"))
                 .font(.headline)
             Form {
-                TextField(String(localized: "Name"), text: $filter.name,
-                          prompt: Text(filter.suggestedName.isEmpty ? String(localized: "Smart Filter") : filter.suggestedName))
-                    .focused($nameFocused)
+                LabeledContent(String(localized: "Name")) {
+                    TextField(String(localized: "Name"), text: $filter.name,
+                              prompt: Text(filter.suggestedName.isEmpty ? String(localized: "Smart Filter") : filter.suggestedName)
+                                .foregroundStyle(.tertiary))
+                        .labelsHidden()
+                        .textFieldStyle(.specimen)
+                        .focused($nameFocused)
+                }
                 LabeledContent(String(localized: "Fonts In")) {
                     Text(scopeTitle)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                TextField(String(localized: "Search"), text: $filter.query,
-                          prompt: Text(String(localized: "Name, maker, or tag")))
+                LabeledContent(String(localized: "Search")) {
+                    TextField(String(localized: "Search"), text: $filter.query,
+                              prompt: Text(String(localized: "Name, maker, or tag")).foregroundStyle(.tertiary))
+                        .labelsHidden()
+                        .textFieldStyle(.specimen)
+                }
                 Picker(String(localized: "Category"), selection: $filter.category) {
                     Text(String(localized: "All Categories")).tag(FontCategory?.none)
                     Divider()
@@ -2711,6 +2730,10 @@ private struct FontStyleRow: View, Equatable {
     let isSelected: Bool
     /// The family row is selected: the row continues its veil.
     let isFamilySelected: Bool
+    /// The styles right above and below are selected too: the rows touch, so
+    /// their veils join square at the shared edge.
+    let isPreviousSelected: Bool
+    let isNextSelected: Bool
     /// The family's last style, which closes the group's veil.
     let isLast: Bool
     let selectionTint: Color?
@@ -2733,6 +2756,8 @@ private struct FontStyleRow: View, Equatable {
             && lhs.previewTextColor == rhs.previewTextColor
             && lhs.isSelected == rhs.isSelected
             && lhs.isFamilySelected == rhs.isFamilySelected
+            && lhs.isPreviousSelected == rhs.isPreviousSelected
+            && lhs.isNextSelected == rhs.isNextSelected
             && lhs.isLast == rhs.isLast
             && lhs.selectionTint == rhs.selectionTint
             && lhs.groupVeilColor == rhs.groupVeilColor
@@ -2800,7 +2825,7 @@ private struct FontStyleRow: View, Equatable {
                     // A selected style gets its own veil, inset under the
                     // family name so it reads as a part of the family.
                     if isSelected {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        StyleGroupVeil(roundsTop: !isPreviousSelected, roundsBottom: !isNextSelected)
                             .fill(selectionTint.opacity(0.22))
                             .padding(.leading, Self.indent)
                     }
@@ -3630,7 +3655,8 @@ private struct ComparisonView: View {
     private var header: some View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
-                TextField(String(localized: "Sample text"), text: $previewText)
+                TextField(String(localized: "Sample text"), text: $previewText,
+                          prompt: Text(String(localized: "Sample text")).foregroundStyle(.tertiary))
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .padding(.horizontal, 14)
@@ -3916,8 +3942,8 @@ private struct ComparisonRow: View {
 }
 
 /// A row's style name, shared by the weight menu and single-style families so
-/// both sit at the same inset and tint.
-private struct ComparisonStyleLabel: View {
+/// both sit at the same inset and tint. Quick Look's comparison uses it too.
+struct ComparisonStyleLabel: View {
     let style: String
     let inkColor: Color
     let showsChevron: Bool
@@ -4205,7 +4231,8 @@ private struct PreviewTextEditor: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            TextField(String(localized: "Enter preview text…"), text: $viewState.previewText)
+            TextField(String(localized: "Preview text"), text: $viewState.previewText,
+                      prompt: Text(String(localized: "Enter preview text…")).foregroundStyle(.tertiary))
                 .textFieldStyle(.plain)
                 .accessibilityLabel(String(localized: "Preview text"))
 
@@ -4320,8 +4347,8 @@ private struct PreviewTextEditor: View {
             Text(title)
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            TextField(prompt, text: text)
-                .textFieldStyle(.roundedBorder)
+            TextField(title, text: text, prompt: Text(prompt).foregroundStyle(.tertiary))
+                .textFieldStyle(.specimen)
         }
     }
 
