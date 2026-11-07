@@ -18,6 +18,18 @@ final class QuickLookController {
     private weak var library: NSWindow?
     /// The panel's frame before it filled the screen.
     private var restoredFrame: NSRect?
+    /// The zoom on screen now. Opening and closing again before it lands
+    /// replaces it, starting the new zoom from where the card is.
+    private var activePeek: ActivePeek?
+
+    private struct ActivePeek {
+        let window: NSWindow
+        let state: PeekState
+        /// The panel's frame the card travels to or from, on screen.
+        let frame: NSRect
+        /// The zoom window's frame, on screen.
+        let bounds: NSRect
+    }
 
     var isVisible: Bool { panel != nil }
 
@@ -67,12 +79,18 @@ final class QuickLookController {
         chrome.controlsShown = false
         panel.orderFront(nil)
         let target = panel.frame
+        let source = Self.cardSource(in: library, for: target)
+        if reverse(to: target, source: source, appearing: true, completion: { [chrome] in
+            panel.alphaValue = 1
+            chrome.controlsShown = true
+        }) {
+            return
+        }
         guard let image = snapshot(of: panel) else {
             panel.alphaValue = 1
             chrome.controlsShown = true
             return
         }
-        let source = Self.cardSource(in: library, for: target)
         peek(image, frame: target, source: source, appearing: true) { [chrome] in
             panel.alphaValue = 1
             chrome.controlsShown = true
@@ -83,12 +101,16 @@ final class QuickLookController {
         guard let panel else { return }
         self.panel = nil
         let frame = panel.frame
+        // The selection may have moved while the panel was open; it returns
+        // to the row selected now.
+        let source = Self.cardSource(in: library, for: frame)
+        if reverse(to: frame, source: source, appearing: false, completion: {}) {
+            panel.orderOut(nil)
+            return
+        }
         let image = snapshot(of: panel)
         panel.orderOut(nil)
         if let image {
-            // The selection may have moved while the panel was open; it
-            // returns to the row selected now.
-            let source = Self.cardSource(in: library, for: frame)
             peek(image, frame: frame, source: source, appearing: false) {}
         }
     }
@@ -161,17 +183,59 @@ final class QuickLookController {
         func local(_ rect: NSRect) -> CGRect {
             CGRect(x: rect.minX - bounds.minX, y: bounds.maxY - rect.maxY, width: rect.width, height: rect.height)
         }
-        let view = PeekView(
-            image: image, target: local(frame), source: local(source),
-            appearing: appearing, reduceMotion: reduceMotion
-        ) { [weak window] in
+        let motion = PeekMotion(target: local(frame), source: local(source), appearing: appearing)
+        let card = PeekView.card(image, scale: NSScreen.main?.backingScaleFactor ?? 2)
+
+        let previous = activePeek
+        let state = PeekState(motion: motion)
+        let peek = ActivePeek(window: window, state: state, frame: frame, bounds: bounds)
+        state.completion = handOver(peek, then: completion)
+        activePeek = peek
+        window.contentView = NSHostingView(rootView: PeekView(image: card, state: state, reduceMotion: reduceMotion))
+        window.orderFront(nil)
+        // Taken down only once the new card is up, so no frame shows neither.
+        previous?.window.orderOut(nil)
+        previous?.window.contentView = nil
+    }
+
+    /// Turns the zoom in flight around, in its own window with its own
+    /// picture, so nothing has to be drawn or built while the card moves.
+    /// Each row starts back from where it is now. Returns whether there was
+    /// a zoom to turn around.
+    private func reverse(to frame: NSRect, source: NSRect, appearing: Bool,
+                         completion: @escaping () -> Void) -> Bool {
+        guard let active = activePeek, !active.state.finished,
+              active.state.motion.appearing != appearing,
+              active.frame == frame, active.bounds.contains(source),
+              let start = active.state.start else { return false }
+        let elapsed = Date.now.timeIntervalSince(start)
+        guard elapsed < active.state.motion.duration else { return false }
+        let bounds = active.bounds
+        func local(_ rect: NSRect) -> CGRect {
+            CGRect(x: rect.minX - bounds.minX, y: bounds.maxY - rect.maxY, width: rect.width, height: rect.height)
+        }
+        active.state.restart(
+            motion: PeekMotion(target: local(frame), source: local(source), appearing: appearing),
+            from: PeekInterruption(motion: active.state.motion, from: active.state.from, time: elapsed),
+            completion: handOver(active, then: completion)
+        )
+        return true
+    }
+
+    /// What a zoom does when it lands: hands over to the real panel (or to
+    /// nothing, when closing) and takes its picture down.
+    private func handOver(_ peek: ActivePeek, then completion: @escaping () -> Void) -> () -> Void {
+        { [weak self, weak window = peek.window] in
+            if self?.activePeek?.state === peek.state { self?.activePeek = nil }
             completion()
             // The real panel draws on the next frame; leaving the picture up
-            // until then keeps the handover from flashing.
-            DispatchQueue.main.async { window?.orderOut(nil) }
+            // until then keeps the handover from flashing. The window is
+            // emptied too, so its pictures do not stay in memory.
+            DispatchQueue.main.async {
+                window?.orderOut(nil)
+                window?.contentView = nil
+            }
         }
-        window.contentView = NSHostingView(rootView: view)
-        window.orderFront(nil)
     }
 
     /// Fills the screen's visible area, or returns to the earlier frame.
@@ -227,6 +291,90 @@ nonisolated struct PeekTuning: Sendable {
     static let current = PeekTuning()
 }
 
+/// A zoom cut short by the one that turned it around: where its rows were
+/// when it stopped. It may itself have turned an earlier one around.
+final class PeekInterruption {
+    let motion: PeekMotion
+    let from: PeekInterruption?
+    let time: Double
+
+    init(motion: PeekMotion, from: PeekInterruption?, time: Double) {
+        self.motion = motion
+        self.from = from
+        self.time = time
+    }
+}
+
+/// One zoom window's motion, which the controller can turn around in place.
+@MainActor
+@Observable
+final class PeekState {
+    private(set) var motion: PeekMotion
+    private(set) var from: PeekInterruption?
+    /// When the motion began; `nil` until the first frame is up.
+    var start: Date?
+    var finished = false
+    @ObservationIgnored var completion: () -> Void = {}
+
+    init(motion: PeekMotion) {
+        self.motion = motion
+    }
+
+    /// Starts a new motion now, from where the rows of the old one are.
+    func restart(motion: PeekMotion, from: PeekInterruption, completion: @escaping () -> Void) {
+        self.motion = motion
+        self.from = from
+        self.completion = completion
+        start = .now
+        finished = false
+    }
+
+    /// Runs the landing once; a motion that was turned around never lands.
+    func complete() {
+        let completion = self.completion
+        self.completion = {}
+        completion()
+    }
+}
+
+/// One zoom's springs, in its window's coordinates.
+struct PeekMotion {
+    let target: CGRect
+    let source: CGRect
+    let appearing: Bool
+    let response: Double
+    let damping: Double
+    let spread: Double
+    /// The bend as the shader takes it: mirrored when closing.
+    let signedBend: Double
+    /// The response of the slowest row, the one beside the source.
+    let slowestResponse: Double
+    /// When the slowest row is within 0.1% of rest.
+    let duration: Double
+
+    init(target: CGRect, source: CGRect, appearing: Bool, tuning: PeekTuning = .current) {
+        self.target = target
+        self.source = source
+        self.appearing = appearing
+        response = appearing ? tuning.openResponse : tuning.response
+        damping = appearing ? tuning.openDamping : tuning.damping
+        spread = appearing ? tuning.openSpread : tuning.spread
+        // How far the row sits from the panel's vertical middle, toward the
+        // bottom when positive. A row in the middle grows evenly.
+        let offset = min(1, max(-1, (source.midY - target.midY) / (target.height / 2)))
+        // m(1 - (1 - edgeBend)m): about linear near the middle, edgeBend at the edge.
+        let magnitude = abs(offset) * (1 - (1 - tuning.edgeBend) * abs(offset))
+        let eased = (offset < 0 ? -magnitude : magnitude) * tuning.genie
+        let bend = eased >= 0 ? eased : 0.75 * eased
+        signedBend = appearing ? bend : -bend
+        slowestResponse = response * (1 + spread * abs(bend))
+        let w = 2 * Double.pi / slowestResponse
+        // Critically damped: about 1.47 responses. Underdamped: the
+        // envelope's decay, e^(-ζωt) = 0.001.
+        duration = damping >= 1 ? slowestResponse * 1.47 : 6.9 / (damping * w)
+    }
+}
+
 /// Whether the bar's buttons are showing: hidden in the picture that
 /// travels, then popped in one after another once the panel has landed.
 @MainActor
@@ -241,95 +389,167 @@ final class QuickLookChrome {
 /// spring, and the rows nearest the source arrive last.
 private struct PeekView: View {
     let image: NSImage
-    let target: CGRect
-    let source: CGRect
-    let appearing: Bool
+    let state: PeekState
     let reduceMotion: Bool
-    let completion: () -> Void
-    @State private var start: Date?
-    @State private var finished = false
-    private let tuning = PeekTuning.current
 
     /// Room past the panel's edges for its shadow.
     static let margin: CGFloat = 56
 
-    /// Signed bend: how far the row sits from the panel's vertical middle,
-    /// toward the bottom when positive. A row in the middle grows evenly.
-    private var bend: Double {
-        let offset = min(1, max(-1, (source.midY - target.midY) / (target.height / 2)))
-        // m(1 - (1 - edgeBend)m): about linear near the middle, edgeBend at the edge.
-        let magnitude = abs(offset) * (1 - (1 - tuning.edgeBend) * abs(offset))
-        let eased = (offset < 0 ? -magnitude : magnitude) * tuning.genie
-        return eased >= 0 ? eased : 0.75 * eased
-    }
-
-    private var response: Double { appearing ? tuning.openResponse : tuning.response }
-    private var damping: Double { appearing ? tuning.openDamping : tuning.damping }
-    private var spread: Double { appearing ? tuning.openSpread : tuning.spread }
-
-    /// The response of the slowest row, the one beside the source.
-    private var slowestResponse: Double { response * (1 + spread * abs(bend)) }
-
-    /// When the slowest row is within 0.1% of rest.
-    private var duration: Double {
-        let w = 2 * Double.pi / slowestResponse
-        // Critically damped: about 1.47 responses. Underdamped: the
-        // envelope's decay, e^(-ζωt) = 0.001.
-        return damping >= 1 ? slowestResponse * 1.47 : 6.9 / (damping * w)
-    }
+    private var motion: PeekMotion { state.motion }
+    private var from: PeekInterruption? { state.from }
+    private var target: CGRect { motion.target }
+    private var source: CGRect { motion.source }
+    private var appearing: Bool { motion.appearing }
+    private var duration: Double { motion.duration }
 
     var body: some View {
-        TimelineView(.animation(paused: finished)) { context in
-            let t = start.map { context.date.timeIntervalSince($0) } ?? 0
+        TimelineView(.animation(paused: state.finished)) { context in
+            let t = state.start.map { context.date.timeIntervalSince($0) } ?? 0
             let time = reduceMotion ? duration : min(t, duration)
+            let table = rowTable(at: time)
             picture
                 .distortionEffect(
                     ShaderLibrary.peekWarp(
-                        .float(time),
                         .float4(paddedTarget.minX, paddedTarget.minY, paddedTarget.width, paddedTarget.height),
                         .float4(paddedSource.minX, paddedSource.minY, paddedSource.width, paddedSource.height),
-                        .float(response),
-                        .float(damping),
-                        .float(appearing ? bend : -bend),
-                        .float(spread),
-                        .float(appearing ? 1 : 0)
+                        .float(table.top),
+                        .floatArray(table.values)
                     ),
                     maxSampleOffset: CGSize(width: max(paddedTarget.maxX, source.maxX),
                                             height: max(paddedTarget.maxY, source.maxY))
                 )
                 .opacity(opacity(at: time))
                 .onChange(of: t >= duration) { _, done in
-                    guard done, !finished else { return }
-                    finished = true
-                    completion()
+                    guard done, !state.finished else { return }
+                    state.finished = true
+                    state.complete()
                 }
         }
         .task {
             if reduceMotion {
-                finished = true
-                completion()
+                state.finished = true
+                state.complete()
                 return
             }
             // The first frame builds the window and compiles the shader;
             // starting the clock after it keeps that time from eating the
             // start of the motion.
             try? await Task.sleep(for: .milliseconds(34))
-            start = .now
+            if state.start == nil { state.start = .now }
         }
     }
 
+    /// `image` is the card already rounded and shadowed (`PeekView.card`),
+    /// as large as the padded target, so no frame has to blur a shadow.
     private var picture: some View {
         ZStack(alignment: .topLeading) {
             Color.clear
             Image(nsImage: image)
                 .resizable()
-                .frame(width: target.width, height: target.height)
-                .clipShape(.rect(cornerRadius: QuickLookController.cornerRadius, style: .continuous))
-                // Dia's card shadow; drawn into the picture, it travels and
-                // shrinks with the card.
-                .shadow(color: .black.opacity(0.35), radius: 12, y: 6)
-                .offset(x: target.minX, y: target.minY)
+                .frame(width: paddedTarget.width, height: paddedTarget.height)
+                .offset(x: paddedTarget.minX, y: paddedTarget.minY)
         }
+    }
+
+    /// The panel's picture with its rounded corners and a shadow, drawn once
+    /// before the zoom. Drawn into the picture, the shadow travels and
+    /// shrinks with the card. The margin around it is the shadow's room. The
+    /// shadow and rim match the ones macOS gives the panel itself (measured
+    /// on screen), so they do not change when the panel takes over.
+    static func card(_ image: NSImage, scale: CGFloat) -> NSImage {
+        let size = image.size
+        let content = Image(nsImage: image)
+            .resizable()
+            .frame(width: size.width, height: size.height)
+            .clipShape(.rect(cornerRadius: QuickLookController.cornerRadius, style: .continuous))
+            // The rim macOS draws on the panel's edge, measured on screen: a
+            // faint light line just inside it and a thin dark one just outside.
+            .overlay {
+                RoundedRectangle(cornerRadius: QuickLookController.cornerRadius, style: .continuous)
+                    .inset(by: 0.5)
+                    .strokeBorder(.white.opacity(0.35), lineWidth: 0.5)
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: QuickLookController.cornerRadius + 0.75, style: .continuous)
+                    .inset(by: -0.75)
+                    .strokeBorder(.black.opacity(0.25), lineWidth: 1)
+            }
+            .shadow(color: .black.opacity(0.23), radius: 8, y: 3)
+            .frame(width: size.width + 2 * margin, height: size.height + 2 * margin)
+        let renderer = ImageRenderer(content: content)
+        renderer.scale = scale
+        return renderer.nsImage ?? image
+    }
+
+    // MARK: - Springs
+
+    /// How far a spring with this response and damping ratio has left to go,
+    /// starting at rest. Below 1 it overshoots a little before settling.
+    private static func remaining(_ t: Double, response: Double, damping: Double) -> Double {
+        if t <= 0 { return 1 }
+        let w = 2 * Double.pi / response
+        if damping >= 1 { return (1 + w * t) * exp(-w * t) }
+        let wd = w * (1 - damping * damping).squareRoot()
+        return exp(-damping * w * t) * (cos(wd * t) + damping * w / wd * sin(wd * t))
+    }
+
+    /// A row's spring response. `bend` is signed: positive when the source
+    /// sits toward the bottom of the card, negative toward the top. `spread`
+    /// is how much slower the row beside the source is than the base
+    /// response, and the far row faster: 0.6 spreads them from 0.4× to 1.6×.
+    private static func rowResponse(_ v: Double, of motion: PeekMotion) -> Double {
+        let bend = motion.signedBend
+        let n = bend < 0 ? 1 - (1 - v).squareRoot() : v.squareRoot()
+        return motion.response * (1 - motion.spread * bend + 2 * motion.spread * bend * n)
+    }
+
+    /// 1 while a row is at the source, 0 once it reaches the card's frame. A
+    /// zoom that interrupted another starts each row where the other had it,
+    /// however many times it was turned around before.
+    private func away(_ v: Double, at time: Double) -> Double {
+        Self.away(v, at: time, motion: motion, from: from)
+    }
+
+    private static func away(_ v: Double, at time: Double, motion: PeekMotion, from: PeekInterruption?) -> Double {
+        let r = remaining(time, response: rowResponse(v, of: motion), damping: motion.damping)
+        let end: Double = motion.appearing ? 0 : 1
+        let begin = from.map { away(v, at: $0.time, motion: $0.motion, from: $0.from) } ?? 1 - end
+        return end + (begin - end) * r
+    }
+
+    /// Which card row each screen row shows, and how far along it is: the
+    /// springs solved once per frame for the shader to look up.
+    private func rowTable(at time: Double) -> (top: Float, values: [Float]) {
+        let samples = 256
+        let target = paddedTarget, source = paddedSource
+        var ys = [Double](repeating: 0, count: samples + 1)
+        var aways = [Double](repeating: 0, count: samples + 1)
+        for i in 0...samples {
+            let v = Double(i) / Double(samples)
+            let a = away(v, at: time)
+            aways[i] = a
+            ys[i] = (target.minY + v * target.height) * (1 - a) + (source.minY + v * source.height) * a
+        }
+        let top = ys[0].rounded(.down)
+        let bottom = ys[samples].rounded(.up)
+        guard bottom > top else { return (Float(top), []) }
+        var values: [Float] = []
+        values.reserveCapacity(2 * Int(bottom - top + 1))
+        var j = 0
+        var y = top
+        while y <= bottom {
+            if y < ys[0] || y > ys[samples] {
+                values.append(-1); values.append(0)
+            } else {
+                while j < samples - 1 && ys[j + 1] < y { j += 1 }
+                let span = ys[j + 1] - ys[j]
+                let k = span > 0 ? min(max((y - ys[j]) / span, 0), 1) : 0
+                values.append(Float((Double(j) + k) / Double(samples)))
+                values.append(Float(aways[j] + (aways[j + 1] - aways[j]) * k))
+            }
+            y += 1
+        }
+        return (Float(top), values)
     }
 
     /// Opening shows the card at once, as the row lifting out. Closing fades
@@ -337,7 +557,7 @@ private struct PeekView: View {
     private func opacity(at time: Double) -> Double {
         guard !appearing else { return 1 }
         // The slowest row decides: the fade waits until it too is 60% home.
-        let w = 2 * Double.pi / slowestResponse
+        let w = 2 * Double.pi / motion.slowestResponse
         let slowest = 1 - (1 + w * time) * exp(-w * time)
         let left = min(1, max(0, (1 - slowest) / 0.4))
         return left * left * (3 - 2 * left)

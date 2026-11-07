@@ -20,8 +20,15 @@ final class FontCatalog {
     /// Tag names the user created. A tag stays in the sidebar while no font
     /// carries it, so it can be prepared before it is assigned.
     private(set) var knownTags: Set<String> = []
+    /// Saved filters, in the order they were created.
+    private(set) var smartFilters: [SmartFilter] = []
+    /// Families gathered as candidates, until they are cleared or kept as a tag.
+    private(set) var quickCollection: Set<FontFamily.ID> = []
     private(set) var isLoading = false
     var errorMessage: String?
+    /// Files activated only until TypeCase quits, with the PostScript names
+    /// they provide. Keyed by standardized file URL.
+    private(set) var temporaryFiles: [URL: Set<String>] = [:]
     private(set) var activationCompletedFiles = 0
     private(set) var activationTotalFiles = 0
     private(set) var isUpdatingActivation = false
@@ -84,6 +91,10 @@ final class FontCatalog {
     @ObservationIgnored private var hasLoadedOnce = false
     @ObservationIgnored private var hasStarted = false
     @ObservationIgnored private var backstopTimer: Timer?
+    @ObservationIgnored private var leftoverTemporaryFiles: [URL] = []
+    private static let temporaryFilesKey = "temporaryActivatedFiles"
+    private static let smartFiltersKey = "smartFilters"
+    private static let quickCollectionKey = "quickCollection"
 
     init() {
         favorites = Set(defaults.stringArray(forKey: "favoriteFamilies") ?? [])
@@ -91,7 +102,14 @@ final class FontCatalog {
             .mapValues(Set.init)
         migrateTags(storedNames: defaults.stringArray(forKey: "tagNames") ?? [])
         activeManagedNames = Set(defaults.stringArray(forKey: "activeManagedFonts") ?? [])
+        // A launch that ended without quitting normally can leave temporary
+        // activations behind; `start()` removes them before the first scan.
+        leftoverTemporaryFiles = (defaults.stringArray(forKey: Self.temporaryFilesKey) ?? [])
+            .map { URL(fileURLWithPath: $0) }
         mixedPairs = Self.loadMixedPairs(defaults: defaults)
+        smartFilters = defaults.data(forKey: Self.smartFiltersKey)
+            .flatMap { try? JSONDecoder().decode([SmartFilter].self, from: $0) } ?? []
+        quickCollection = Set(defaults.stringArray(forKey: Self.quickCollectionKey) ?? [])
         rebuildAllTags()
         folderMonitor.onChanges = { [weak self] paths in self?.refresh(changedPaths: paths) }
     }
@@ -109,6 +127,11 @@ final class FontCatalog {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in self?.refresh() }
         })
+        lifecycleObservers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.endTemporaryActivations() }
+        })
         lifecycleObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -123,6 +146,7 @@ final class FontCatalog {
             }.value
             guard let self else { return }
             if let snapshot { await self.adopt(snapshot) }
+            await self.removeLeftoverTemporaryActivations()
             self.refresh()
         }
     }
@@ -133,7 +157,9 @@ final class FontCatalog {
             families: families, familyByID: familyByID, favorites: favorites, userTags: userTags,
             taggedFamilyIDs: taggedFamilyIDs, familySystemScopes: familySystemScopes,
             familyFolderAncestors: familyFolderAncestors, duplicatesByFamily: duplicatesByFamily,
-            files: fileCache, mixedPairs: mixedPairs, coverageMatches: coverageMatches
+            files: fileCache, mixedPairs: mixedPairs,
+            smartFilters: Dictionary(uniqueKeysWithValues: smartFilters.map { ($0.id, $0) }),
+            quickCollection: quickCollection, coverageMatches: coverageMatches
         )
     }
 
@@ -373,6 +399,81 @@ final class FontCatalog {
         tagCounts = ids.mapValues(\.count)
     }
 
+    // MARK: - Quick Collection
+
+    func isInQuickCollection(_ family: FontFamily) -> Bool {
+        quickCollection.contains(family.id)
+    }
+
+    func setInQuickCollection(_ included: Bool, families: [FontFamily]) {
+        let ids = Set(families.map(\.id))
+        let updated = included ? quickCollection.union(ids) : quickCollection.subtracting(ids)
+        guard updated != quickCollection else { return }
+        quickCollection = updated
+        saveQuickCollection()
+    }
+
+    func clearQuickCollection() {
+        guard !quickCollection.isEmpty else { return }
+        quickCollection = []
+        saveQuickCollection()
+    }
+
+    /// Keeps the gathered families as a tag, creating it or adding to an
+    /// existing one, and returns the stored tag name. The collection is left
+    /// as it is, so it can still be refined or cleared.
+    @discardableResult
+    func saveQuickCollection(asTag name: String) -> String? {
+        guard let tag = createTag(name) else { return nil }
+        for id in quickCollection {
+            guard let family = familyByID[id] else { continue }
+            addTag(tag, to: family)
+        }
+        return tag
+    }
+
+    private func saveQuickCollection() {
+        defaults.set(quickCollection.sorted(), forKey: Self.quickCollectionKey)
+        dataRevision += 1
+    }
+
+    // MARK: - Smart filters
+
+    func smartFilter(withID id: SmartFilter.ID) -> SmartFilter? {
+        smartFilters.first { $0.id == id }
+    }
+
+    /// Saves a filter and returns it. An empty name falls back to a default.
+    @discardableResult
+    func addSmartFilter(_ filter: SmartFilter) -> SmartFilter {
+        var filter = filter
+        filter.name = Self.normalizedTag(filter.name) ?? String(localized: "Smart Filter")
+        smartFilters.append(filter)
+        saveSmartFilters()
+        return filter
+    }
+
+    func renameSmartFilter(_ id: SmartFilter.ID, to name: String) {
+        guard let normalized = Self.normalizedTag(name),
+              let index = smartFilters.firstIndex(where: { $0.id == id }),
+              smartFilters[index].name != normalized else { return }
+        smartFilters[index].name = normalized
+        saveSmartFilters()
+    }
+
+    func deleteSmartFilter(_ id: SmartFilter.ID) {
+        guard smartFilters.contains(where: { $0.id == id }) else { return }
+        smartFilters.removeAll { $0.id == id }
+        saveSmartFilters()
+    }
+
+    private func saveSmartFilters() {
+        if let data = try? JSONEncoder().encode(smartFilters) {
+            defaults.set(data, forKey: Self.smartFiltersKey)
+        }
+        dataRevision += 1
+    }
+
     // MARK: - Mixed pairs
 
     /// The pair a list selection names, or nil when the selection is not a
@@ -540,6 +641,8 @@ final class FontCatalog {
             switch section {
             case .favorites:
                 return favoriteCount
+            case .quickCollection:
+                return quickCollection.intersection(familyIDs).count
             case .system:
                 return systemFontCount
             case .local:
@@ -557,6 +660,9 @@ final class FontCatalog {
             return folderCounts[folder.standardizedFileURL, default: 0]
         case .tag(let tag):
             return tagCounts[Self.tagKey(tag), default: 0]
+        case .smartFilter:
+            // Counted from the filtered list the window shows.
+            return 0
         }
     }
 
@@ -734,11 +840,16 @@ final class FontCatalog {
         // surviving copy shares their names.
         // Only registered copies are turned off and, on failure, back on. An
         // installed one in ~/Library/Fonts goes out of use when it moves.
-        let active = removing.filter { $0.isActive && CTFontManagerGetScopeForURL($0.url as CFURL) == .user }
+        let scopes = Dictionary(uniqueKeysWithValues: removing.map {
+            ($0.url, CTFontManagerGetScopeForURL($0.url as CFURL))
+        })
+        let active = removing.filter { $0.isActive && scopes[$0.url]?.isRegistered == true }
         func register(_ enabled: Bool, _ files: [DuplicateCleanupFile]) async -> [FontRegistrationOutcome] {
             guard !files.isEmpty else { return [] }
+            // A restored copy goes back to the scope it was registered in.
             let actions = files.map {
-                FontRegistrationAction(url: $0.url, names: $0.names, enabled: enabled, skipIfAlreadyScoped: true)
+                FontRegistrationAction(url: $0.url, names: $0.names, enabled: enabled, skipIfAlreadyScoped: true,
+                                       scope: scopes[$0.url] ?? .user)
             }
             let outcomes = await registrationQueue.enqueue { [registrar] in await registrar.synchronize(actions) }
             let urls = Set(files.map(\.url))
@@ -1042,7 +1153,8 @@ final class FontCatalog {
                 url: url,
                 names: cached.descriptorNames,
                 enabled: true,
-                skipIfAlreadyScoped: false
+                skipIfAlreadyScoped: false,
+                scope: temporaryFiles[url.standardizedFileURL] != nil ? .session : .user
             )
             actions.append(action)
         }
@@ -1060,12 +1172,25 @@ final class FontCatalog {
     /// Enables or disables every managed file behind the given families,
     /// registering undo when a manager is provided. The row's radio button and
     /// the context menu, including a multi-selection, all come through here.
-    func setEnabled(_ enabled: Bool, families: [FontFamily], undoManager: UndoManager? = nil) {
+    func setEnabled(_ enabled: Bool, families: [FontFamily], temporarily: Bool = false,
+                    undoManager: UndoManager? = nil) {
         guard !isUpdatingActivation else { return }
-        let states = activationStates(for: families)
-            .filter { $0.enabled != enabled }
-            .map { FontActivationState(url: $0.url, names: $0.names, enabled: enabled) }
+        let states = Self.changes(activationStates(for: families), enabled: enabled, temporarily: temporarily)
         applyActivation(states, undoManager: undoManager)
+    }
+
+    /// The states that move the given files to the requested activation. A
+    /// lasting activation also takes over a temporary one; a temporary
+    /// activation never shortens a lasting one.
+    nonisolated static func changes(
+        _ states: [FontActivationState], enabled: Bool, temporarily: Bool
+    ) -> [FontActivationState] {
+        states.filter { state in
+            guard enabled else { return state.enabled }
+            return temporarily ? !state.enabled : !state.enabled || state.temporary
+        }.map {
+            FontActivationState(url: $0.url, names: $0.names, enabled: enabled, temporary: enabled && temporarily)
+        }
     }
 
     /// Uses file paths rather than family membership: a family's other styles
@@ -1074,11 +1199,9 @@ final class FontCatalog {
         folderActivationFiles[folder.standardizedFileURL] ?? []
     }
 
-    func setEnabled(_ enabled: Bool, in folder: URL, undoManager: UndoManager? = nil) {
+    func setEnabled(_ enabled: Bool, in folder: URL, temporarily: Bool = false, undoManager: UndoManager? = nil) {
         guard !isUpdatingActivation else { return }
-        let states = activationStates(in: folder)
-            .filter { $0.enabled != enabled }
-            .map { FontActivationState(url: $0.url, names: $0.names, enabled: enabled) }
+        let states = Self.changes(activationStates(in: folder), enabled: enabled, temporarily: temporarily)
         applyActivation(states, undoManager: undoManager)
     }
 
@@ -1089,13 +1212,15 @@ final class FontCatalog {
         _ enabled: Bool,
         faces: [FontFace],
         in family: FontFamily,
+        temporarily: Bool = false,
         undoManager: UndoManager? = nil
     ) {
         guard !isUpdatingActivation else { return }
         let urls = Set(faces.compactMap(\.fileURL?.standardizedFileURL))
-        let states = activationStates(for: [family])
-            .filter { urls.contains($0.url.standardizedFileURL) && $0.enabled != enabled }
-            .map { FontActivationState(url: $0.url, names: $0.names, enabled: enabled) }
+        let states = Self.changes(
+            activationStates(for: [family]).filter { urls.contains($0.url.standardizedFileURL) },
+            enabled: enabled, temporarily: temporarily
+        )
         applyActivation(states, undoManager: undoManager)
     }
 
@@ -1153,10 +1278,12 @@ final class FontCatalog {
         // recorded activation state in step with the file-level registration. The
         // family's faces are the fallback for a file the cache no longer holds.
         let faces = family.faces.filter { $0.fileURL?.standardizedFileURL == url.standardizedFileURL }
+        let enabled = faces.contains(where: \.isInstalled)
         return FontActivationState(
             url: url,
             names: fileCache[url]?.descriptorNames ?? Set(faces.map(\.postScriptName)),
-            enabled: faces.contains(where: \.isInstalled)
+            enabled: enabled,
+            temporary: enabled && temporaryFiles[url.standardizedFileURL] != nil
         )
     }
 
@@ -1174,14 +1301,17 @@ final class FontCatalog {
 
     private func performActivation(_ states: [FontActivationState]) {
         var enabledByURL: [URL: Bool] = [:]
+        var temporaryURLs: Set<URL> = []
         var actions: [FontRegistrationAction] = []
         for state in states where enabledByURL[state.url] == nil {
             enabledByURL[state.url] = state.enabled
+            if state.enabled && state.temporary { temporaryURLs.insert(state.url) }
             actions.append(FontRegistrationAction(
                 url: state.url,
                 names: state.names,
                 enabled: state.enabled,
-                skipIfAlreadyScoped: true
+                skipIfAlreadyScoped: true,
+                scope: state.enabled && state.temporary ? .session : .user
             ))
         }
         guard !actions.isEmpty else { return }
@@ -1209,7 +1339,8 @@ final class FontCatalog {
                     let end = min(start + Self.registrationBatchSize, actions.count)
                     let batch = Array(actions[start..<end])
                     let outcomes = await self.registrar.synchronize(batch)
-                    self.applyToggleOutcomes(outcomes, enabledByURL: enabledByURL, reportErrors: false)
+                    self.applyToggleOutcomes(outcomes, enabledByURL: enabledByURL,
+                                             temporaryURLs: temporaryURLs, reportErrors: false)
                     failures += outcomes.filter { !$0.succeeded }.map { $0.errorDescription ?? $0.url.lastPathComponent }
                     let successful = outcomes.filter(\.succeeded)
                     let urls = Set(successful.map(\.url))
@@ -1227,7 +1358,8 @@ final class FontCatalog {
         }
     }
 
-    private func applyToggleOutcomes(_ outcomes: [FontRegistrationOutcome], enabledByURL: [URL: Bool], reportErrors: Bool = true) {
+    private func applyToggleOutcomes(_ outcomes: [FontRegistrationOutcome], enabledByURL: [URL: Bool],
+                                     temporaryURLs: Set<URL> = [], reportErrors: Bool = true) {
         var failures: [String] = []
         for outcome in outcomes {
             let enabled = enabledByURL[outcome.url] ?? true
@@ -1239,14 +1371,75 @@ final class FontCatalog {
                     activeManagedNames.subtract(outcome.names)
                     deactivatedManagedNames.formUnion(outcome.names)
                 }
+                let key = outcome.url.standardizedFileURL
+                if enabled && temporaryURLs.contains(outcome.url) {
+                    temporaryFiles[key] = outcome.names
+                } else {
+                    temporaryFiles.removeValue(forKey: key)
+                }
             } else {
                 failures.append(outcome.errorDescription ?? outcome.url.lastPathComponent)
             }
         }
-        defaults.set(Array(activeManagedNames), forKey: "activeManagedFonts")
+        storeActivation()
         if reportErrors && !failures.isEmpty {
             errorMessage = failures.joined(separator: "\n")
         }
+    }
+
+    /// Persists the lasting activations, and the temporary files so a launch
+    /// that does not quit normally can still undo them next time.
+    private func storeActivation() {
+        let temporaryNames = Set(temporaryFiles.values.flatMap { $0 })
+        defaults.set(Array(activeManagedNames.subtracting(temporaryNames)), forKey: "activeManagedFonts")
+        if temporaryFiles.isEmpty {
+            defaults.removeObject(forKey: Self.temporaryFilesKey)
+        } else {
+            defaults.set(temporaryFiles.keys.map(\.path).sorted(), forKey: Self.temporaryFilesKey)
+        }
+    }
+
+    /// Whether every active managed file of the family is a temporary
+    /// activation.
+    func isTemporarilyActive(_ family: FontFamily) -> Bool {
+        guard !temporaryFiles.isEmpty else { return false }
+        let active = family.faces.filter { $0.isManaged && $0.isInstalled }.compactMap(\.fileURL)
+        return !active.isEmpty && active.allSatisfy { temporaryFiles[$0.standardizedFileURL] != nil }
+    }
+
+    func isTemporarilyActive(_ face: FontFace) -> Bool {
+        guard face.isManaged, face.isInstalled, let url = face.fileURL else { return false }
+        return temporaryFiles[url.standardizedFileURL] != nil
+    }
+
+    /// Whether any of the families has a temporary activation that a lasting
+    /// one could replace.
+    func hasTemporaryActivation(in families: [FontFamily]) -> Bool {
+        !temporaryFiles.isEmpty && families.contains { family in
+            family.faces.contains { isTemporarilyActive($0) }
+        }
+    }
+
+    /// Undoes the temporary activations as TypeCase quits. The app is about
+    /// to exit, so the registrations are removed synchronously.
+    private func endTemporaryActivations() {
+        for url in temporaryFiles.keys where CTFontManagerGetScopeForURL(url as CFURL) == .session {
+            CTFontManagerUnregisterFontsForURL(url as CFURL, .session, nil)
+        }
+        let names = Set(temporaryFiles.values.flatMap { $0 })
+        activeManagedNames.subtract(names)
+        temporaryFiles = [:]
+        storeActivation()
+    }
+
+    /// Removes the temporary activations a previous launch left registered
+    /// because it did not quit normally.
+    private func removeLeftoverTemporaryActivations() async {
+        let urls = leftoverTemporaryFiles
+        leftoverTemporaryFiles = []
+        guard !urls.isEmpty else { return }
+        _ = await registrationQueue.enqueue { [registrar] in await registrar.removeSessionRegistrations(urls) }
+        storeActivation()
     }
 
     private static func activationActionName(for states: [FontActivationState]) -> String {

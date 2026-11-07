@@ -20,8 +20,13 @@ actor FontCoverage {
         let fileURL: URL?
     }
 
-    private var characterSets = BoundedCache<FaceKey, CFCharacterSet>(countLimit: 512, costLimit: 8 * 1024 * 1024)
-    private var unavailableFaces = BoundedCache<FaceKey, Bool>(countLimit: 512)
+    // Every preview face is checked in order on each new preview text. An LRU
+    // smaller than the library evicts, during that scan, exactly the faces
+    // the next scan needs first, so every check rebuilt every set. The limits
+    // hold the whole of a large library; a character set takes about 8 KB per
+    // Unicode plane it uses, so a few thousand fonts stay within tens of MB.
+    private var characterSets = BoundedCache<FaceKey, CFCharacterSet>(countLimit: 8192, costLimit: 96 * 1024 * 1024)
+    private var unavailableFaces = BoundedCache<FaceKey, Bool>(countLimit: 8192)
     private var descriptorsByURL = BoundedCache<URL, [String: CTFontDescriptor]>(countLimit: 128, costLimit: 2048)
     private var unreadableURLs = BoundedCache<URL, Bool>(countLimit: 128)
 

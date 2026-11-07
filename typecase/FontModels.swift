@@ -56,6 +56,9 @@ nonisolated struct FontActivationState: Sendable, Hashable {
     let url: URL
     let names: Set<String>
     let enabled: Bool
+    /// An enabled file that is registered only until TypeCase quits (or the
+    /// user logs out), rather than for every later login.
+    var temporary: Bool = false
 }
 
 /// One axis of a variable font with the range Core Text reports.
@@ -211,6 +214,8 @@ nonisolated struct LibrarySection: Hashable, Identifiable, Sendable {
 
     static let all = LibrarySection(rawValue: "all")
     static let favorites = LibrarySection(rawValue: "favorites")
+    /// Candidates gathered while choosing fonts, before they are kept as a tag.
+    static let quickCollection = LibrarySection(rawValue: "quickCollection")
     static let system = LibrarySection(rawValue: "system")
     static let local = LibrarySection(rawValue: "local")
     /// The saved Japanese + Latin combinations.
@@ -229,7 +234,7 @@ nonisolated struct LibrarySection: Hashable, Identifiable, Sendable {
     /// Whether this raw value names a section this build can show. A persisted
     /// selection from an older or newer build must not become a blank row.
     var isKnown: Bool {
-        provider != nil || [.all, .favorites, .system, .local, .mixed, .duplicates].contains(self)
+        provider != nil || [.all, .favorites, .quickCollection, .system, .local, .mixed, .duplicates].contains(self)
     }
 
     var title: String {
@@ -237,6 +242,7 @@ nonisolated struct LibrarySection: Hashable, Identifiable, Sendable {
         switch self {
         case .all: return String(localized: "All Fonts")
         case .favorites: return String(localized: "Favorites")
+        case .quickCollection: return String(localized: "Quick Collection")
         case .system: return String(localized: "System Fonts")
         case .local: return String(localized: "Local Library")
         case .mixed: return String(localized: "Mixed Fonts")
@@ -250,6 +256,7 @@ nonisolated struct LibrarySection: Hashable, Identifiable, Sendable {
         switch self {
         case .all: return .symbol("textformat")
         case .favorites: return .symbol("star")
+        case .quickCollection: return .symbol("tray")
         case .system: return .symbol("macbook")
         case .local: return .symbol("folder")
         case .mixed: return .customSymbol("mixed.font")
@@ -297,6 +304,7 @@ nonisolated enum LibrarySelection: Hashable, Sendable {
     case systemScope(SystemFontScope)
     case folder(URL)
     case tag(String)
+    case smartFilter(SmartFilter.ID)
 
     var icon: SourceIcon {
         switch self {
@@ -304,7 +312,84 @@ nonisolated enum LibrarySelection: Hashable, Sendable {
         case .systemScope(let scope): scope.icon
         case .folder: .symbol("folder")
         case .tag: .symbol("tag")
+        case .smartFilter: .symbol(SmartFilter.symbolName)
         }
+    }
+
+    /// A stable string for storing the destination a smart filter narrows.
+    /// Mixed Fonts and smart filters have no family list to narrow, so they
+    /// are not stored.
+    var storageKey: String? {
+        switch self {
+        case .section(let section): section == .mixed ? nil : "section:\(section.rawValue)"
+        case .systemScope(let scope): "scope:\(scope.rawValue)"
+        case .folder(let url): "folder:\(url.standardizedFileURL.path)"
+        case .tag(let tag): "tag:\(tag)"
+        case .smartFilter: nil
+        }
+    }
+
+    init?(storageKey: String) {
+        let parts = storageKey.split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return nil }
+        switch parts[0] {
+        case "section":
+            let section = LibrarySection(rawValue: parts[1])
+            guard section.isKnown, section != .mixed else { return nil }
+            self = .section(section)
+        case "scope":
+            guard let scope = SystemFontScope(rawValue: parts[1]) else { return nil }
+            self = .systemScope(scope)
+        case "folder": self = .folder(URL(fileURLWithPath: parts[1], isDirectory: true))
+        case "tag": self = .tag(parts[1])
+        default: return nil
+        }
+    }
+}
+
+/// Saved filters: a destination narrowed by search text, a category, and an
+/// activation status, kept in the sidebar so they apply with one click.
+nonisolated struct SmartFilter: Identifiable, Hashable, Codable, Sendable {
+    static let symbolName = "line.3.horizontal.decrease.circle"
+
+    let id: UUID
+    var name: String
+    /// The destination the filter narrows, as `LibrarySelection.storageKey`.
+    var scope: String
+    var query: String
+    var category: FontCategory?
+    var activation: String
+
+    init(id: UUID = UUID(), name: String, scope: LibrarySelection, query: String,
+         category: FontCategory?, activation: ActivationFilter) {
+        self.id = id
+        self.name = name
+        self.scope = scope.storageKey ?? LibrarySelection.section(.all).storageKey!
+        self.query = query
+        self.category = category
+        self.activation = activation.rawValue
+    }
+
+    var scopeSelection: LibrarySelection {
+        LibrarySelection(storageKey: scope) ?? .section(.all)
+    }
+
+    var activationFilter: ActivationFilter {
+        ActivationFilter(rawValue: activation) ?? .all
+    }
+
+    /// A name describing the criteria, offered when the filter is made.
+    var suggestedName: String {
+        var parts: [String] = []
+        if !query.isEmpty { parts.append(query) }
+        if let category { parts.append(category.title) }
+        if activationFilter != .all { parts.append(activationFilter.title) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Whether the filter narrows its destination at all.
+    var hasCriteria: Bool {
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || category != nil || activationFilter != .all
     }
 }
 

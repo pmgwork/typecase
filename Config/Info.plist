@@ -10,5 +10,18 @@
 	<true/>
 	<key>SUEnableDownloaderService</key>
 	<true/>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>pmgwork.typecase.font-family</string>
+			<key>UTTypeDescription</key>
+			<string>TypeCase Font Family</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

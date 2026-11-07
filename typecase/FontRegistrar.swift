@@ -11,6 +11,17 @@ nonisolated struct FontRegistrationAction: Sendable {
     /// When `true`, the Core Text call is skipped if the font is already in the
     /// desired state. Scans use `false` so a replaced font file is re-registered.
     let skipIfAlreadyScoped: Bool
+    /// Where an enabled font is registered: `.user` keeps it across logins,
+    /// `.session` only until the user logs out (a temporary activation, which
+    /// TypeCase also undoes when it quits). Removal always uses the scope the
+    /// font is registered in.
+    var scope: CTFontManagerScope = .user
+}
+
+nonisolated extension CTFontManagerScope {
+    /// Whether the scope holds a registration TypeCase manages: per user or
+    /// per login session.
+    var isRegistered: Bool { self == .user || self == .session }
 }
 
 nonisolated struct FontRegistrationOutcome: Sendable {
@@ -29,11 +40,11 @@ nonisolated struct FontRegistrationFailure: Sendable {
 
 nonisolated struct FontRegistrationBackend: Sendable {
     var scope: @Sendable (URL) -> CTFontManagerScope
-    var update: @Sendable ([URL], Bool) async -> [FontRegistrationFailure]
+    var update: @Sendable ([URL], Bool, CTFontManagerScope) async -> [FontRegistrationFailure]
 
     static let coreText = Self(
         scope: { CTFontManagerGetScopeForURL($0 as CFURL) },
-        update: { urls, enabled in
+        update: { urls, enabled, scope in
             await withCheckedContinuation { continuation in
                 let result = FontRegistrationBatchResult()
                 let handler: (CFArray, Bool) -> Bool = { errors, done in
@@ -51,9 +62,9 @@ nonisolated struct FontRegistrationBackend: Sendable {
                     return true
                 }
                 if enabled {
-                    CTFontManagerRegisterFontURLs(urls as CFArray, .user, true, handler)
+                    CTFontManagerRegisterFontURLs(urls as CFArray, scope, true, handler)
                 } else {
-                    CTFontManagerUnregisterFontURLs(urls as CFArray, .user, handler)
+                    CTFontManagerUnregisterFontURLs(urls as CFArray, scope, handler)
                 }
             }
         }
@@ -90,38 +101,56 @@ actor FontRegistrar {
     func synchronize(_ actions: [FontRegistrationAction]) async -> [FontRegistrationOutcome] {
         guard !actions.isEmpty else { return [] }
         var results: [Int: FontRegistrationOutcome] = [:]
-        var unregister: [Int] = []
-        var register: [Int] = []
+        // Core Text removes a registration only from the scope it was made
+        // in, so removals are grouped by the font's current scope.
+        var unregister: [CTFontManagerScope: [Int]] = [:]
+        var register: [CTFontManagerScope: [Int]] = [:]
         for (index, action) in actions.enumerated() {
-            let userRegistered = backend.scope(action.url) == .user
+            let current = backend.scope(action.url)
             if action.enabled {
-                if userRegistered && action.skipIfAlreadyScoped {
+                if current == action.scope && action.skipIfAlreadyScoped {
                     results[index] = outcome(action, failures: [])
                 } else {
-                    if userRegistered { unregister.append(index) }
-                    register.append(index)
+                    // A refresh, or a move between a temporary and a lasting
+                    // activation, removes the old registration first.
+                    if current.isRegistered { unregister[current, default: []].append(index) }
+                    register[action.scope, default: []].append(index)
                 }
-            } else if userRegistered {
-                unregister.append(index)
+            } else if current.isRegistered {
+                unregister[current, default: []].append(index)
             } else {
                 results[index] = outcome(action, failures: [])
             }
         }
-        if !unregister.isEmpty {
-            let failures = await backend.update(unregister.map { actions[$0].url }, false)
-            for index in unregister {
+        for (scope, indices) in unregister.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+            let failures = await backend.update(indices.map { actions[$0].url }, false, scope)
+            for index in indices {
                 let result = outcome(actions[index], failures: failures)
                 // Failed refresh unregistration must not be reported as a
                 // successful registration of the replacement file.
                 if !actions[index].enabled || !result.succeeded { results[index] = result }
             }
         }
-        register.removeAll { results[$0] != nil }
-        if !register.isEmpty {
-            let failures = await backend.update(register.map { actions[$0].url }, true)
-            for index in register { results[index] = outcome(actions[index], failures: failures) }
+        for (scope, indices) in register.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+            let pending = indices.filter { results[$0] == nil }
+            guard !pending.isEmpty else { continue }
+            let failures = await backend.update(pending.map { actions[$0].url }, true, scope)
+            for index in pending { results[index] = outcome(actions[index], failures: failures) }
         }
         return actions.indices.compactMap { results[$0] }
+    }
+
+    /// Removes the session registrations of the given files, leaving files
+    /// registered in any other scope alone. Used to undo temporary activations
+    /// a previous launch could not undo.
+    func removeSessionRegistrations(_ urls: [URL]) async -> [FontRegistrationOutcome] {
+        let session = urls.filter { backend.scope($0) == .session }
+        guard !session.isEmpty else { return [] }
+        let failures = await backend.update(session, false, .session)
+        return session.map {
+            outcome(FontRegistrationAction(url: $0, names: [], enabled: false, skipIfAlreadyScoped: true),
+                    failures: failures)
+        }
     }
 
     private func outcome(_ action: FontRegistrationAction, failures: [FontRegistrationFailure]) -> FontRegistrationOutcome {

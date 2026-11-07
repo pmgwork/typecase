@@ -1,0 +1,455 @@
+import AppKit
+import Observation
+import SwiftUI
+
+/// The sidebar rows that fonts can be added to, as the keys their rows
+/// register under and the feedback flies to.
+nonisolated enum SidebarAddTarget: Hashable, Sendable {
+    case favorites
+    case quickCollection
+    case tag(String)
+}
+
+extension Notification.Name {
+    /// Posted when an added font reaches its sidebar row; the object is the
+    /// `SidebarAddTarget`. The row acknowledges it then, not when the data
+    /// changed, so its pulse lands with the flight.
+    static let sidebarAddArrived = Notification.Name("TypeCaseSidebarAddArrived")
+}
+
+/// Shows fonts being added to a sidebar row: a chip with the font's name
+/// leaves the pointer, flies into the row, and a small panel opens from the
+/// row listing what arrived. It is drawn in a transparent, click-through
+/// window over the main window, so it can cross the sidebar and the list.
+@MainActor
+enum AddFeedback {
+    struct Item: Identifiable, Hashable {
+        let id: FontFamily.ID
+        let name: String
+        let postScriptName: String?
+        let fileURL: URL?
+    }
+
+    private static var rows: [SidebarAddTarget: WeakRow] = [:]
+    private static var sources: [FontFamily.ID: WeakRow] = [:]
+    private static var sourceOfRow: [ObjectIdentifier: FontFamily.ID] = [:]
+    private static var overlays: [ObjectIdentifier: Overlay] = [:]
+
+    private struct WeakRow { weak var view: NSView? }
+
+    /// Called by a sidebar row whenever it lays out, so the flight knows
+    /// where the row is.
+    static func register(_ row: NSView, for target: SidebarAddTarget) {
+        rows[target] = WeakRow(view: row)
+    }
+
+    /// Called by a font row in the library as it lays out, so a font added
+    /// from anywhere takes off from its own row. Rows are reused for other
+    /// fonts as the list scrolls, so a row names one family at a time.
+    static func registerSource(_ row: NSView, for familyID: FontFamily.ID) {
+        let key = ObjectIdentifier(row)
+        if let previous = sourceOfRow[key], previous != familyID, sources[previous]?.view === row {
+            sources[previous] = nil
+        }
+        sourceOfRow[key] = familyID
+        sources[familyID] = WeakRow(view: row)
+    }
+
+    /// Where the chip takes off: the middle of the first added font's row
+    /// while it is on screen, otherwise the pointer.
+    private static func takeoff(for families: [FontFamily]) -> NSPoint {
+        for family in families {
+            guard let row = sources[family.id]?.view, let window = row.window,
+                  sourceOfRow[ObjectIdentifier(row)] == family.id else { continue }
+            let visible = row.visibleRect
+            guard visible.height > 0 else { continue }
+            let frame = window.convertToScreen(row.convert(row.bounds, to: nil))
+            // The middle of the row.
+            return NSPoint(x: frame.midX, y: frame.midY)
+        }
+        return NSEvent.mouseLocation
+    }
+
+    /// Plays the feedback for families just added to `target`. Without a
+    /// visible row for the target only the row's acknowledgement is sent.
+    static func show(_ families: [FontFamily], addedTo target: SidebarAddTarget, title: String) {
+        guard !families.isEmpty else { return }
+        guard let row = rows[target]?.view, let window = row.window, row.visibleRect.height > 0 else {
+            NotificationCenter.default.post(name: .sidebarAddArrived, object: target)
+            return
+        }
+        let items = families.map {
+            Item(id: $0.id, name: $0.name, postScriptName: $0.previewFace?.postScriptName, fileURL: $0.previewFace?.fileURL)
+        }
+        let rowOnScreen = window.convertToScreen(row.convert(row.bounds, to: nil))
+        overlay(for: window).play(
+            items: items,
+            title: title,
+            from: takeoff(for: families),
+            to: rowOnScreen,
+            target: target
+        )
+    }
+
+    private static func overlay(for window: NSWindow) -> Overlay {
+        let key = ObjectIdentifier(window)
+        if let overlay = overlays[key], overlay.parent === window { return overlay }
+        let overlay = Overlay(parent: window)
+        overlays[key] = overlay
+        return overlay
+    }
+
+    // MARK: - Overlay window
+
+    @MainActor
+    private final class Overlay {
+        weak var parent: NSWindow?
+        let panel: NSPanel
+        let model = AddFeedbackModel()
+
+        init(parent: NSWindow) {
+            self.parent = parent
+            panel = NSPanel(
+                contentRect: parent.frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: true
+            )
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = false
+            panel.ignoresMouseEvents = true
+            panel.isReleasedWhenClosed = false
+            panel.collectionBehavior = [.fullScreenAuxiliary, .transient]
+            let host = NSHostingView(rootView: AddFeedbackView(model: model))
+            host.sizingOptions = []
+            panel.contentView = host
+            model.onFinish = { [weak self] in self?.hide() }
+        }
+
+        func play(items: [Item], title: String, from start: NSPoint, to row: NSRect, target: SidebarAddTarget) {
+            guard let parent else { return }
+            panel.setFrame(parent.frame, display: false)
+            panel.appearance = parent.effectiveAppearance
+            if panel.parent == nil {
+                parent.addChildWindow(panel, ordered: .above)
+            }
+            panel.orderFront(nil)
+
+            // SwiftUI in the panel measures from its top-left corner.
+            let frame = panel.frame
+            func local(_ point: NSPoint) -> CGPoint {
+                CGPoint(x: point.x - frame.minX, y: frame.maxY - point.y)
+            }
+            let rowTopLeft = local(NSPoint(x: row.minX, y: row.maxY))
+            let rowRect = CGRect(origin: rowTopLeft, size: row.size)
+            model.event = AddFeedbackModel.Event(
+                items: items,
+                title: title,
+                start: local(start),
+                row: rowRect,
+                target: target
+            )
+        }
+
+        private func hide() {
+            parent?.removeChildWindow(panel)
+            panel.orderOut(nil)
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class AddFeedbackModel {
+    struct Event: Identifiable {
+        let id = UUID()
+        let items: [AddFeedback.Item]
+        let title: String
+        let start: CGPoint
+        let row: CGRect
+        let target: SidebarAddTarget
+    }
+
+    var event: Event?
+    @ObservationIgnored var onFinish: () -> Void = {}
+
+    func finish(_ id: UUID) {
+        guard event?.id == id else { return }
+        event = nil
+        onFinish()
+    }
+}
+
+private struct AddFeedbackView: View {
+    let model: AddFeedbackModel
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if let event = model.event {
+                AddFeedbackEventView(event: event, finish: { model.finish(event.id) })
+                    .id(event.id)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+private struct AddFeedbackEventView: View {
+    let event: AddFeedbackModel.Event
+    let finish: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var chipShown = false
+    @State private var chipArrived = false
+    @State private var chipWidth: CGFloat = 0
+    @State private var panelOpen = false
+
+    private static let panelWidth: CGFloat = 250
+
+    /// Where the chip's leading edge lands: the row's icon.
+    private var landing: CGPoint {
+        CGPoint(x: event.row.minX + 20, y: event.row.midY)
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            panel
+                .frame(width: Self.panelWidth, alignment: .leading)
+                .scaleEffect(panelOpen ? 1 : 0.4, anchor: .topLeading)
+                .blur(radius: panelOpen ? 0 : 4)
+                .opacity(panelOpen ? 1 : 0)
+                .offset(x: event.row.minX + 10, y: event.row.maxY + 4)
+
+            chip
+                .opacity(chipShown ? 1 : 0)
+                .onGeometryChange(for: CGFloat.self, of: \.size.width) { chipWidth = $0 }
+                .modifier(ArcFlight(
+                    time: chipArrived ? 1 : 0,
+                    // The chip hangs from its leading edge; it starts centred
+                    // on the takeoff point.
+                    start: CGPoint(x: event.start.x - chipWidth / 2, y: event.start.y),
+                    // Drop a little below the row and toward the sidebar,
+                    // swing round, then rise into the row from below.
+                    control1: CGPoint(x: event.start.x - chipWidth / 2 - 30, y: event.start.y + 70),
+                    control2: CGPoint(x: landing.x - 30, y: max(landing.y + 140, event.start.y + 40)),
+                    end: landing
+                ))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task { await run() }
+    }
+
+    private func run() async {
+        if reduceMotion {
+            NotificationCenter.default.post(name: .sidebarAddArrived, object: event.target)
+            withAnimation(.easeOut(duration: 0.15)) { panelOpen = true }
+        } else {
+            // Wait for the chip's width so it can start centred.
+            for _ in 0..<10 where chipWidth == 0 {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            chipShown = true
+            // Time runs linearly; the flight eases it itself, because the
+            // appearance and the tilt follow the clock, not the position.
+            withAnimation(.linear(duration: ArcFlight.duration)) { chipArrived = true }
+            // The panel begins to open just as the chip touches down, so the
+            // two read as one movement.
+            try? await Task.sleep(for: .milliseconds(368))
+            NotificationCenter.default.post(name: .sidebarAddArrived, object: event.target)
+            withAnimation(.spring(duration: 0.45, bounce: 0.2)) { panelOpen = true }
+        }
+        try? await Task.sleep(for: .seconds(2.2))
+        withAnimation(.easeIn(duration: 0.2)) { panelOpen = false }
+        try? await Task.sleep(for: .seconds(0.25))
+        finish()
+    }
+
+    private var targetSymbol: String {
+        switch event.target {
+        case .favorites: "star.fill"
+        case .quickCollection: "tray.and.arrow.down.fill"
+        case .tag: "tag.fill"
+        }
+    }
+
+    /// An opaque pill, so it stays legible over the rows it crosses.
+    private var chip: some View {
+        HStack(spacing: 7) {
+            Image(systemName: targetSymbol)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 20, height: 20)
+                .background(.quaternary, in: Circle())
+            Text(event.items[0].name)
+                .font(FontResolver.shared.previewFont(
+                    postScriptName: event.items[0].postScriptName,
+                    fileURL: event.items[0].fileURL,
+                    size: 14
+                ))
+                .lineLimit(1)
+            if event.items.count > 1 {
+                Text(verbatim: "+\(event.items.count - 1)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 12)
+        .padding(.vertical, 5)
+        .frame(maxWidth: 240)
+        .fixedSize()
+        .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
+        .overlay { Capsule().strokeBorder(.separator) }
+        .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+    }
+
+    private var panel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(event.title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            ForEach(event.items.prefix(3)) { item in
+                Text(item.name)
+                    .font(FontResolver.shared.previewFont(
+                        postScriptName: item.postScriptName,
+                        fileURL: item.fileURL,
+                        size: 14
+                    ))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            if event.items.count > 3 {
+                Text(String(localized: "and \(event.items.count - 3) more"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(width: Self.panelWidth, alignment: .leading)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+extension SidebarAddTarget {
+    /// The heading of the panel that opens from the row.
+    @MainActor
+    var addedTitle: String {
+        switch self {
+        case .favorites: String(localized: "Added to \(LibrarySection.favorites.title)")
+        case .quickCollection: String(localized: "Added to \(LibrarySection.quickCollection.title)")
+        case .tag(let tag): String(localized: "Added to \(tag)")
+        }
+    }
+}
+
+/// Flies the chip from the font's row into the sidebar row. Driven by
+/// elapsed time from 0 to 1; the position follows an eased progress along a
+/// cubic curve, while the chip's appearance and tilt follow the clock.
+private struct ArcFlight: ViewModifier, Animatable {
+    static let duration: Double = 0.4
+    /// Leaves the row at once, slows through the turn, and speeds up again
+    /// as it is pulled into the sidebar row.
+    private static let easing = (x1: 0.12, y1: 0.5, x2: 0.78, y2: 0.32)
+    private static let appearDuration: Double = 0.2
+
+    var time: CGFloat
+    let start: CGPoint
+    let control1: CGPoint
+    let control2: CGPoint
+    let end: CGPoint
+
+    var animatableData: CGFloat {
+        get { time }
+        set { time = newValue }
+    }
+
+    private static func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> CGFloat {
+        let t = min(max((x - edge0) / (edge1 - edge0), 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    /// The progress a CSS-style cubic Bézier timing curve gives at time `x`.
+    private static func eased(_ x: CGFloat) -> CGFloat {
+        let (x1, y1, x2, y2) = easing
+        var low: CGFloat = 0, high: CGFloat = 1
+        for _ in 0..<40 {
+            let m = (low + high) / 2
+            let xm = 3 * (1 - m) * (1 - m) * m * x1 + 3 * (1 - m) * m * m * x2 + m * m * m
+            if xm < x { low = m } else { high = m }
+        }
+        let s = (low + high) / 2
+        return 3 * (1 - s) * (1 - s) * s * y1 + 3 * (1 - s) * s * s * y2 + s * s * s
+    }
+
+    /// An ease-out that passes 1 by `amount` before settling; with no
+    /// overshoot it is a cubic ease-out.
+    private static func backOut(_ x: CGFloat, amount: CGFloat) -> CGFloat {
+        let s = amount * 10, u = x - 1
+        return 1 + u * u * ((s + 1) * u + s)
+    }
+
+    func body(content: Content) -> some View {
+        let x = min(max(time, 0), 1)
+        let t = Self.eased(x)
+        let u = 1 - t
+        let a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t
+        let point = CGPoint(
+            x: a * start.x + b * control1.x + c * control2.x + d * end.x,
+            y: a * start.y + b * control1.y + c * control2.y + d * end.y
+        )
+        // Appears from nothing over the first 200 ms: grows, easing out
+        // without overshoot, and fades in.
+        let appear = min(x * Self.duration / Self.appearDuration, 1)
+        let grow = Self.backOut(appear, amount: 0)
+        // Full size for the first third of the way, then shrinking into the row.
+        let flight = 1 - 0.55 * Self.smoothstep(0.33, 1, t)
+        // Level at takeoff, a slight lean left, then over to lean right as it
+        // comes in, like taking a turn.
+        let tilt = -1 * Self.smoothstep(0, 0.3, x) + 7 * Self.smoothstep(0.55, 1, x)
+        // Shrinking keeps the leading edge fixed; growing and tilting turn
+        // about the middle of what is left.
+        let centre = UnitPoint(x: flight / 2, y: 0.5)
+        content
+            .scaleEffect(flight, anchor: .leading)
+            .scaleEffect(grow, anchor: centre)
+            .rotationEffect(.degrees(tilt), anchor: centre)
+            .opacity(min(appear * 1.6, 1) * (1 - Self.smoothstep(0.82, 1, t)))
+            .frame(width: 0, height: 0, alignment: .leading)
+            .position(point)
+    }
+}
+
+/// Registers the library row's content as the place a font takes off from
+/// when it is added to the sidebar.
+struct AddFeedbackSource: NSViewRepresentable {
+    let familyID: FontFamily.ID
+
+    func makeNSView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.familyID = familyID
+        return probe
+    }
+
+    func updateNSView(_ probe: Probe, context: Context) {
+        probe.familyID = familyID
+        probe.register()
+    }
+
+    final class Probe: NSView {
+        var familyID: FontFamily.ID?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            register()
+        }
+
+        // The probe itself fills the row's content. The table row view is
+        // not used: it reaches under the sidebar, so its edge is hidden.
+        func register() {
+            guard let familyID, window != nil else { return }
+            AddFeedback.registerSource(self, for: familyID)
+        }
+    }
+}

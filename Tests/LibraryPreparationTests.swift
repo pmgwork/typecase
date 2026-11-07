@@ -85,6 +85,44 @@ private actor PreparationProbe {
         try require(covered.filter(request()).ids == ["Alpha", "Gamma"])
         let mixed = try input.filter(request("Gamma", selection: .section(.mixed)))
         precondition(mixed.mixedPairs == [input.mixedPairs[1]] && mixed.ids == [input.mixedPairs[1].selectionID])
+
+        // The Quick Collection lists the gathered families.
+        var gathered = input
+        gathered.quickCollection = ["Delta", "Beta", "Missing"]
+        try require(gathered.filter(request(selection: .section(.quickCollection))).ids == ["Beta", "Delta"])
+        try require(input.filter(request(selection: .section(.quickCollection))).sectionIsEmpty)
+
+        // A smart filter narrows its own destination with its saved criteria;
+        // the toolbar's filters apply on top, and a deleted one shows nothing.
+        let local = SmartFilter(name: "Local", scope: .section(.local), query: "",
+                                category: nil, activation: .all)
+        let enabled = SmartFilter(name: "Enabled", scope: .section(.all), query: "",
+                                  category: .sansSerif, activation: .enabled)
+        let tagged = SmartFilter(name: "Work", scope: .tag("Work"), query: "gam",
+                                 category: nil, activation: .disabled)
+        let serif = SmartFilter(name: "Serif", scope: .section(.all), query: "",
+                                category: .serif, activation: .all)
+        var saved = input
+        saved.smartFilters = Dictionary(uniqueKeysWithValues: [local, enabled, tagged, serif].map { ($0.id, $0) })
+        func smart(_ filter: SmartFilter, _ query: String = "") throws -> [String] {
+            try saved.filter(request(query, selection: .smartFilter(filter.id))).ids
+        }
+        try require(smart(local) == ["Beta", "Gamma"])
+        try require(smart(local, "Gam") == ["Gamma"])
+        try require(smart(enabled) == ["Alpha", "Delta"])
+        try require(smart(tagged) == ["Gamma"])
+        try require(saved.filter(request(selection: .smartFilter(serif.id))).sectionIsEmpty,
+                    "Fonts the saved criteria exclude do not count toward the destination")
+        try require(saved.filter(request(selection: .smartFilter(UUID()))).sectionIsEmpty)
+
+        // A smart filter's destination survives storage, folders included.
+        let folder = LibrarySelection.folder(URL(fileURLWithPath: "/fixtures/fonts", isDirectory: true))
+        for selection in [LibrarySelection.section(.favorites), .systemScope(.user), folder, .tag("A:B")] {
+            try require(selection.storageKey.flatMap(LibrarySelection.init(storageKey:)) == selection)
+        }
+        try require(LibrarySelection.section(.mixed).storageKey == nil)
+        let decoded = try JSONDecoder().decode([SmartFilter].self, from: JSONEncoder().encode([tagged]))
+        try require(decoded == [tagged] && decoded[0].scopeSelection == .tag("Work"))
     }
 
     @MainActor static func testPreparation() async {

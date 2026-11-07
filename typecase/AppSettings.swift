@@ -68,6 +68,16 @@ final class AppSettings {
     var showDuplicatesSection: Bool {
         didSet { defaults.set(showDuplicatesSection, forKey: Key.showDuplicatesSection) }
     }
+    var showQuickCollectionSection: Bool {
+        didSet { defaults.set(showQuickCollectionSection, forKey: Key.showQuickCollectionSection) }
+    }
+    var showSmartFiltersSection: Bool {
+        didSet { defaults.set(showSmartFiltersSection, forKey: Key.showSmartFiltersSection) }
+    }
+    /// The name a font row carries when it is dragged into another app.
+    var dragNameFormat: FontNameFormat {
+        didSet { defaults.set(dragNameFormat.rawValue, forKey: Key.dragNameFormat) }
+    }
     /// Per-face variable-axis adjustments, keyed by PostScript name and the
     /// four-character axis tag.
     private(set) var variableAxes: [String: [String: Double]] {
@@ -103,6 +113,9 @@ final class AppSettings {
         showTagsSection = defaults.object(forKey: Key.showTagsSection) as? Bool ?? true
         showMixedSection = defaults.object(forKey: Key.showMixedSection) as? Bool ?? true
         showDuplicatesSection = defaults.object(forKey: Key.showDuplicatesSection) as? Bool ?? true
+        showQuickCollectionSection = defaults.object(forKey: Key.showQuickCollectionSection) as? Bool ?? true
+        showSmartFiltersSection = defaults.object(forKey: Key.showSmartFiltersSection) as? Bool ?? true
+        dragNameFormat = defaults.string(forKey: Key.dragNameFormat).flatMap(FontNameFormat.init(rawValue:)) ?? .familyName
         variableAxes = (defaults.dictionary(forKey: Key.variableAxes) as? [String: [String: Double]]) ?? [:]
         lastSelection = defaults.stringArray(forKey: Key.lastSelection) ?? []
         lastLocation = defaults.string(forKey: Key.lastLocation) ?? ""
@@ -235,6 +248,7 @@ final class AppSettings {
         var sections: [LibrarySection] = []
         if showAllSection { sections.append(.all) }
         if showFavoritesSection { sections.append(.favorites) }
+        if showQuickCollectionSection { sections.append(.quickCollection) }
         if showMixedSection { sections.append(.mixed) }
         if showDuplicatesSection { sections.append(.duplicates) }
         if showSystemSection { sections.append(.system) }
@@ -252,6 +266,7 @@ final class AppSettings {
             switch section {
             case .all: return showAllSection
             case .favorites: return showFavoritesSection
+            case .quickCollection: return showQuickCollectionSection
             case .system: return showSystemSection
             case .local: return showLocalSection
             case .mixed: return showMixedSection
@@ -261,6 +276,7 @@ final class AppSettings {
         case .systemScope: return showSystemSection
         case .folder: return true
         case .tag: return showTagsSection
+        case .smartFilter: return showSmartFiltersSection
         }
     }
 
@@ -307,6 +323,7 @@ final class AppSettings {
         case .section(let section): encoded = "section:\(section.rawValue)"
         case .systemScope(let scope): encoded = "scope:\(scope.rawValue)"
         case .tag(let tag): encoded = "tag:\(tag)"
+        case .smartFilter(let id): encoded = "smart:\(id.uuidString)"
         case .folder: encoded = nil
         }
         guard let encoded, encoded != lastLocation else { return }
@@ -323,6 +340,7 @@ final class AppSettings {
             return section.isKnown ? LibrarySelection.section(section) : nil
         case "scope": return SystemFontScope(rawValue: parts[1]).map(LibrarySelection.systemScope)
         case "tag": return LibrarySelection.tag(parts[1])
+        case "smart": return UUID(uuidString: parts[1]).map(LibrarySelection.smartFilter)
         default: return nil
         }
     }
@@ -346,6 +364,9 @@ final class AppSettings {
         static let showTagsSection = "showTagsSection"
         static let showMixedSection = "showMixedSection"
         static let showDuplicatesSection = "showDuplicatesSection"
+        static let showQuickCollectionSection = "showQuickCollectionSection"
+        static let showSmartFiltersSection = "showSmartFiltersSection"
+        static let dragNameFormat = "dragNameFormat"
         static let variableAxes = "variableAxes"
         static let lastSelection = "lastSelection"
         static let lastLocation = "lastLocation"
@@ -365,6 +386,38 @@ private extension AppSettings {
 }
 
 /// The specimen color pairs offered in the toolbar's color popover and menu.
+/// Which of a font's names goes to another app: when a row is dragged out
+/// of the library.
+nonisolated enum FontNameFormat: String, CaseIterable, Identifiable, Sendable {
+    case familyName
+    case englishName
+    case postScriptName
+    case cssFontFamily
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .familyName: String(localized: "Family Name")
+        case .englishName: String(localized: "English Name")
+        case .postScriptName: String(localized: "PostScript Name")
+        case .cssFontFamily: String(localized: "CSS font-family")
+        }
+    }
+
+    /// The text for a family row, or for one of its style rows when `face`
+    /// is given. The PostScript name names the row's own face: the style, or
+    /// the family's preview style.
+    func text(for family: FontFamily, face: FontFace? = nil) -> String {
+        switch self {
+        case .familyName: family.name
+        case .englishName: family.localizedName
+        case .postScriptName: (face ?? family.previewFace)?.postScriptName ?? family.localizedName
+        case .cssFontFamily: "font-family: \"\(family.name)\";"
+        }
+    }
+}
+
 enum PreviewColorPreset: CaseIterable, Identifiable {
     // Shown four to a row: light pairs first, then dark ones.
     case system, light, sepia, rose
@@ -496,6 +549,15 @@ extension View {
     /// background the system appearance is kept.
     func specimenColorScheme(for background: Color?) -> some View {
         modifier(SpecimenColorSchemeModifier(background: background))
+    }
+
+    /// Paints a sheet in the specimen palette: its background is the chosen
+    /// canvas color, and its labels and controls take the matching
+    /// appearance. With no chosen colors the system sheet is kept.
+    func specimenSheet(background: Color?, text: Color?) -> some View {
+        specimenColorScheme(for: background)
+            .specimenInk(for: text)
+            .presentationBackground(background.map(AnyShapeStyle.init) ?? AnyShapeStyle(.background))
     }
 }
 

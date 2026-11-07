@@ -13,9 +13,25 @@ final class FontResolver {
     private(set) var revision = 0
     static let shared = FontResolver()
 
-    @ObservationIgnored private var availability = BoundedCache<String, Bool>(countLimit: 2048)
-    @ObservationIgnored private var descriptorsByURL = BoundedCache<URL, [String: CTFontDescriptor]>(countLimit: 128, costLimit: 2048)
-    @ObservationIgnored private var unreadableURLs = BoundedCache<URL, Bool>(countLimit: 128)
+    @ObservationIgnored private var availability = BoundedCache<String, Bool>(countLimit: 8192)
+    // Scrolling the list asks for every row's file again as rows come back
+    // into view. A cache smaller than the library evicted the files the next
+    // rows needed, so scrolling kept re-reading font files on the main actor.
+    @ObservationIgnored private var descriptorsByURL = BoundedCache<URL, [String: CTFontDescriptor]>(countLimit: 4096, costLimit: 65536)
+    @ObservationIgnored private var unreadableURLs = BoundedCache<URL, Bool>(countLimit: 4096)
+    /// The fonts already made for previews. Handing SwiftUI the same font for
+    /// the same face and size lets it reuse its text layout, rather than
+    /// building a new Core Text font, and laying the text out again, each
+    /// time a row is drawn.
+    @ObservationIgnored private var previewFonts = BoundedCache<PreviewFontKey, Font>(countLimit: 2048)
+
+    private struct PreviewFontKey: Hashable {
+        let postScriptName: String
+        let fileURL: URL?
+        let size: CGFloat
+        let variations: [UInt32: Double]?
+        let features: [String: Bool]
+    }
 
     func isAvailable(_ postScriptName: String) -> Bool {
         if let cached = availability.value(forKey: postScriptName) { return cached }
@@ -45,6 +61,22 @@ final class FontResolver {
         features: [String: Bool] = [:]
     ) -> Font {
         guard let postScriptName else { return .system(size: size) }
+        let key = PreviewFontKey(postScriptName: postScriptName, fileURL: fileURL, size: size,
+                                 variations: variations, features: features)
+        if let cached = previewFonts.value(forKey: key) { return cached }
+        let font = makePreviewFont(postScriptName: postScriptName, fileURL: fileURL, size: size,
+                                   variations: variations, features: features)
+        previewFonts.insert(font, forKey: key)
+        return font
+    }
+
+    private func makePreviewFont(
+        postScriptName: String,
+        fileURL: URL?,
+        size: CGFloat,
+        variations: [UInt32: Double]?,
+        features: [String: Bool]
+    ) -> Font {
         if let descriptor = customizedDescriptor(
             postScriptName: postScriptName, fileURL: fileURL, size: size,
             variations: variations, features: features
@@ -58,8 +90,7 @@ final class FontResolver {
               let descriptor = descriptor(postScriptName: postScriptName, fileURL: fileURL) else {
             return .system(size: size)
         }
-        let font = CTFontCreateWithFontDescriptor(descriptor, size, nil)
-        return Font(font)
+        return Font(CTFontCreateWithFontDescriptor(descriptor, size, nil))
     }
 
     /// The same resolution as `previewFont`, as an `NSFont` for AppKit text
@@ -204,10 +235,13 @@ final class FontResolver {
         availability.removeAll()
         descriptorsByURL.removeAll()
         unreadableURLs.removeAll()
+        previewFonts.removeAll()
     }
 
     func invalidate(names: Set<String>, urls: Set<URL>) {
         revision += 1
+        // A font made before registration changed may now resolve otherwise.
+        previewFonts.removeAll()
         for name in names { availability.removeValue(forKey: name) }
         for url in urls {
             let normalized = url.standardizedFileURL

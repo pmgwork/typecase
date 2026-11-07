@@ -34,7 +34,15 @@ nonisolated enum LibrarySortOrder: String, CaseIterable, Identifiable, Sendable 
 final class LibraryViewState {
     var selection: Set<FontFamily.ID> = []
     var searchText = ""
-    var librarySelection: LibrarySelection = .section(.all)
+    var librarySelection: LibrarySelection = .section(.all) {
+        didSet {
+            // A smart filter brings its own criteria; filters left in the
+            // toolbar would narrow it further without showing why.
+            if case .smartFilter = librarySelection, librarySelection != oldValue { clearFilters() }
+        }
+    }
+    /// Asks the sidebar to name the current filters as a new smart filter.
+    var isSavingSmartFilter = false
     var category: FontCategory?
     var activationFilter: ActivationFilter = .all
     var sortOrder: LibrarySortOrder = .name
@@ -170,6 +178,46 @@ final class LibraryViewState {
         activationFilter = .all
     }
 
+    /// Whether the toolbar's search or filters narrow the list.
+    var hasActiveFilters: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || category != nil || activationFilter != .all
+    }
+
+    /// Whether a smart filter can be made here: every destination that lists
+    /// fonts can be narrowed.
+    var canSaveSmartFilter: Bool {
+        librarySelection != .section(.mixed)
+    }
+
+    /// A new smart filter for the form to start from: the shown destination
+    /// with the toolbar's search and filters. While a smart filter is shown,
+    /// its destination and criteria, with any set in the toolbar replacing
+    /// its own.
+    func smartFilterDraft(catalog: FontCatalog) -> SmartFilter {
+        var scope = librarySelection
+        var query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var category = category
+        var activation = activationFilter
+        if case .smartFilter(let id) = librarySelection, let base = catalog.smartFilter(withID: id) {
+            scope = base.scopeSelection
+            query = query.isEmpty ? base.query : query
+            category = category ?? base.category
+            activation = activation == .all ? base.activationFilter : activation
+        }
+        var filter = SmartFilter(name: "", scope: scope, query: query, category: category, activation: activation)
+        filter.name = filter.suggestedName
+        return filter
+    }
+
+    /// Saves the smart filter and shows it.
+    @discardableResult
+    func saveSmartFilter(_ filter: SmartFilter, catalog: FontCatalog) -> SmartFilter {
+        let saved = catalog.addSmartFilter(filter)
+        librarySelection = .smartFilter(saved.id)
+        return saved
+    }
+
     /// Keep the inspector in sync with the rows currently shown in the list.
     func reconcileVisibleSelection(with ids: [FontFamily.ID]) {
         let retained = selection.intersection(ids)
@@ -279,10 +327,10 @@ final class LibraryViewState {
             missingProvider = false
         }
         let missingTag: Bool
-        if case .tag(let tag) = librarySelection {
-            missingTag = !catalog.hasTag(tag)
-        } else {
-            missingTag = false
+        switch librarySelection {
+        case .tag(let tag): missingTag = !catalog.hasTag(tag)
+        case .smartFilter(let id): missingTag = catalog.smartFilter(withID: id) == nil
+        default: missingTag = false
         }
         guard missingProvider || missingTag else { return }
         if let fallback = settings.visibleSidebarSections.first(where: { section in

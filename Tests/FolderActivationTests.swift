@@ -19,6 +19,19 @@ struct FolderActivationTests {
         precondition(index[URL(fileURLWithPath: "/Library/TestFonts/Collection/Nested", isDirectory: true)] == [files[1]])
         precondition(index[url("/Library")] == nil, "Never expose a parent outside the added roots")
         precondition(FontCatalog.folderActivationIndex(files, roots: []).isEmpty)
-        print("PASS: folder activation scope, descendants, mixed states, overlapping roots, collections and deduplication")
+
+        // A temporary activation only reaches inactive files; a lasting one
+        // also takes over temporary files, and deactivation reaches both.
+        let inactive = FontActivationState(url: url("/f/Off.otf"), names: ["Off"], enabled: false)
+        let lasting = FontActivationState(url: url("/f/On.otf"), names: ["On"], enabled: true)
+        let temporary = FontActivationState(url: url("/f/Temp.otf"), names: ["Temp"], enabled: true, temporary: true)
+        let states = [inactive, lasting, temporary]
+        let untilQuit = FontCatalog.changes(states, enabled: true, temporarily: true)
+        precondition(untilQuit.map(\.url) == [inactive.url] && untilQuit.allSatisfy { $0.enabled && $0.temporary })
+        let forGood = FontCatalog.changes(states, enabled: true, temporarily: false)
+        precondition(forGood.map(\.url) == [inactive.url, temporary.url] && forGood.allSatisfy { $0.enabled && !$0.temporary })
+        let off = FontCatalog.changes(states, enabled: false, temporarily: false)
+        precondition(off.map(\.url) == [lasting.url, temporary.url] && off.allSatisfy { !$0.enabled && !$0.temporary })
+        print("PASS: folder activation scope, descendants, mixed states, overlapping roots, collections, deduplication and temporary activation")
     }
 }

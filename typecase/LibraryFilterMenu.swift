@@ -24,7 +24,7 @@ struct LibraryFilterMenu: NSViewRepresentable {
     func updateNSView(_ button: NSPopUpButton, context: Context) {
         button.menu = context.coordinator.makeMenu(for: viewState, settings: settings)
         button.setAccessibilityLabel(String(localized: "Filter"))
-        button.toolTip = String(localized: "Filter by category and status, and choose the list order")
+        button.toolTip = String(localized: "Filter by category and status, choose the list order, and save the filters")
     }
 
     @MainActor
@@ -91,6 +91,11 @@ struct LibraryFilterMenu: NSViewRepresentable {
             favorites.state = settings.favoritesFirst ? .on : .off
             order.addItem(favorites)
             addSubmenu(order, to: menu)
+            menu.addItem(.separator())
+
+            let save = item(String(localized: "Save as Smart Filter…"), action: #selector(saveSmartFilter(_:)))
+            save.isEnabled = viewState.canSaveSmartFilter
+            menu.addItem(save)
             return menu
         }
 
@@ -136,6 +141,10 @@ struct LibraryFilterMenu: NSViewRepresentable {
         @objc private func selectOrder(_ sender: NSMenuItem) {
             guard let raw = sender.representedObject as? String, let order = LibrarySortOrder(rawValue: raw) else { return }
             viewState?.sortOrder = order
+        }
+
+        @objc private func saveSmartFilter(_ sender: NSMenuItem) {
+            viewState?.isSavingSmartFilter = true
         }
 
         @objc private func toggleFavoritesFirst(_ sender: NSMenuItem) {

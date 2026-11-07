@@ -2,66 +2,33 @@
 #include <SwiftUI/SwiftUI_Metal.h>
 using namespace metal;
 
-// The peek motion: every row of the card rides its own critically damped
-// spring between the source rect and the card's frame. Rows far from the
-// source settle sooner than the ones beside it, so the card bends like a
-// genie on the way. Modeled on DiaTweaks' Peek, which follows iOS's app-open
-// springs; this warps per pixel row instead of a 3×3 mesh.
+// The peek motion: every row of the card rides its own spring between the
+// source rect and the card's frame, so the card bends like a genie on the
+// way. Modeled on DiaTweaks' Peek. Where each row is depends only on its
+// height, so the springs are solved once per screen row on the CPU
+// (`PeekView.rowTable`); this only looks the row up and stretches it across.
 
-namespace peek {
-    /// How far a spring with this response and damping ratio has left to go,
-    /// starting at rest. Below 1 it overshoots a little before settling.
-    inline float remaining(float t, float response, float damping) {
-        if (t <= 0.0) return 1.0;
-        float w = 2.0 * M_PI_F / response;
-        if (damping >= 1.0) return (1.0 + w * t) * exp(-w * t);
-        float wd = w * sqrt(1.0 - damping * damping);
-        return exp(-damping * w * t) * (cos(wd * t) + damping * w / wd * sin(wd * t));
-    }
-
-    /// A row's spring response. `bend` is signed: positive when the source
-    /// sits toward the bottom of the card, negative toward the top. `spread`
-    /// is how much slower the row beside the source is than the base
-    /// response, and the far row faster: 0.6 spreads them from 0.4× to 1.6×.
-    inline float rowResponse(float v, float response, float bend, float spread) {
-        float n = bend < 0.0 ? 1.0 - sqrt(1.0 - v) : sqrt(v);
-        return response * (1.0 - spread * bend + 2.0 * spread * bend * n);
-    }
-
-    /// 1 while a row is at the source, 0 once it reaches the card's frame.
-    inline float away(float v, float t, float response, float damping, float bend, float spread, float opening) {
-        float r = remaining(t, rowResponse(v, response, bend, spread), damping);
-        return opening > 0.5 ? r : 1.0 - r;
-    }
-
-    inline float rowY(float v, float t, float4 target, float4 source, float response, float damping,
-                      float bend, float spread, float opening) {
-        float a = away(v, t, response, damping, bend, spread, opening);
-        return mix(target.y + v * target.w, source.y + v * source.w, a);
-    }
-}
-
-/// Rects are x, y, width, height in the view's coordinates; the picture is
-/// drawn unwarped at `target`. `t` is the time since the motion began.
-[[ stitchable ]] float2 peekWarp(float2 position, float t, float4 target, float4 source,
-                                 float response, float damping, float bend, float spread, float opening) {
+/// `target` and `source` are x, y, width, height in the view's coordinates;
+/// the picture is drawn unwarped at `target`. `rows` holds, for each screen
+/// row from `top` down, one point apart, the card row drawn there (0 at the
+/// card's top, 1 at its bottom; negative where the card is not) and how far
+/// it is from the card's frame toward the source (0 to 1).
+[[ stitchable ]] float2 peekWarp(float2 position, float4 target, float4 source, float top,
+                                 device const float *rows, int count) {
     const float2 outside = float2(0.5, 0.5);
-    // Rows keep their order, so a row's height on screen grows with v and a
-    // bisection finds the row drawn at this pixel.
-    float lo = 0.0, hi = 1.0;
-    for (int i = 0; i < 18; i++) {
-        float mid = 0.5 * (lo + hi);
-        if (peek::rowY(mid, t, target, source, response, damping, bend, spread, opening) < position.y) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    float v = 0.5 * (lo + hi);
-    if (abs(peek::rowY(v, t, target, source, response, damping, bend, spread, opening) - position.y) > 1.0) {
+    int n = count / 2;
+    float f = position.y - top;
+    if (n < 2 || f < 0.0 || f > float(n - 1)) {
         return outside;
     }
-    float a = peek::away(v, t, response, damping, bend, spread, opening);
+    int i = min(int(f), n - 2);
+    float k = f - float(i);
+    float v0 = rows[2 * i], v1 = rows[2 * i + 2];
+    if (v0 < 0.0 || v1 < 0.0) {
+        return outside;
+    }
+    float v = mix(v0, v1, k);
+    float a = mix(rows[2 * i + 1], rows[2 * i + 3], k);
     float left = mix(target.x, source.x, a);
     float right = mix(target.x + target.z, source.x + source.z, a);
     float u = (position.x - left) / max(right - left, 0.0001);

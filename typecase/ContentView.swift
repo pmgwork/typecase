@@ -54,8 +54,6 @@ struct ContentView: View {
         .environment(\.activationTint, Color.activationTint(
             background: settings.previewBackgroundColor, text: settings.previewTextColor
         ))
-        // As the search field's focus ring: the specimen text color.
-        .environment(\.contextMenuRing, settings.previewTextColor?.opacity(0.8))
         // Preserve the principal region so trailing controls stay right-aligned.
         .toolbarTitleDisplayMode(.inline)
         // In full screen the toolbar moves to a window of its own; a visible
@@ -523,6 +521,7 @@ private struct Sidebar: View {
     @AppStorage("systemScopesExpanded") private var systemScopesExpanded = true
     @AppStorage("foldersExpanded") private var foldersExpanded = true
     @AppStorage("tagsExpanded") private var tagsExpanded = true
+    @AppStorage("smartFiltersExpanded") private var smartFiltersExpanded = true
     @State private var isDropTargeted = false
     @State private var isAddingTag = false
     @State private var newTagName = ""
@@ -532,6 +531,16 @@ private struct Sidebar: View {
     @State private var isMixedRowHovered = false
     @State private var isFoldersHeaderHovered = false
     @State private var isTagsHeaderHovered = false
+    @State private var isSmartFiltersHeaderHovered = false
+    @State private var smartFilterDraft = SmartFilter(name: "", scope: .section(.all), query: "",
+                                                      category: nil, activation: .all)
+    @State private var smartFilterBeingRenamed: SmartFilter.ID?
+    @State private var renamedSmartFilterName = ""
+    @State private var isSavingCollectionAsTag = false
+    @State private var collectionTagName = ""
+    @State private var quickCollectionPulse = 0
+    @State private var favoritesPulse = 0
+    @State private var tagPulses: [String: Int] = [:]
 
     /// The sidebar's labels and icons take the specimen text color. AppKit
     /// lists reset an inherited foreground style, so rows set it themselves.
@@ -554,10 +563,11 @@ private struct Sidebar: View {
         List(selection: $viewState.librarySelection) {
             Section {
                 if settings.showAllSection { sectionRow(.all) }
-                if settings.showFavoritesSection { sectionRow(.favorites) }
+                if settings.showFavoritesSection { favoritesRow }
+                if settings.showQuickCollectionSection { quickCollectionRow }
                 if settings.showMixedSection { mixedRow }
                 if settings.showDuplicatesSection { sectionRow(.duplicates) }
-                if (settings.showAllSection || settings.showFavoritesSection
+                if (settings.showAllSection || settings.showFavoritesSection || settings.showQuickCollectionSection
                     || settings.showMixedSection || settings.showDuplicatesSection)
                     && (settings.showSystemSection || settings.showLocalSection) {
                     Divider()
@@ -576,6 +586,10 @@ private struct Sidebar: View {
                     Text(String(localized: "Providers"))
                         .foregroundStyle(sidebarMutedInk)
                 }
+            }
+
+            if settings.showSmartFiltersSection {
+                smartFiltersSection
             }
 
             Section {
@@ -644,7 +658,8 @@ private struct Sidebar: View {
                 Section {
                     if tagsExpanded {
                         ForEach(catalog.allTags, id: \.self) { tag in
-                            SidebarLabel(title: tag, systemImage: "tag")
+                            SidebarLabel(title: tag, icon: .symbol("tag"), pulse: tagPulses[tag] ?? 0)
+                                .modifier(FamilyDropTarget(target: .tag(tag)) { dropFamilies($0, onTag: tag) })
                                 .background(TableRowEmphasisConfigurator())
                                 .badge(selectedCount(for: .tag(tag)))
                                 .tag(LibrarySelection.tag(tag))
@@ -688,6 +703,9 @@ private struct Sidebar: View {
         // inactive selection appearance instead of an accent-color fill.
         .environment(\.controlActiveState, .inactive)
         .listStyle(.sidebar)
+        .onReceive(NotificationCenter.default.publisher(for: .sidebarAddArrived)) { note in
+            if case .tag(let tag) = note.object as? SidebarAddTarget { tagPulses[tag, default: 0] += 1 }
+        }
         .onChange(of: systemScopesExpanded) { _, expanded in
             // Collapsing while a scope is visible moves the selection to the
             // parent row so the list and the sidebar still agree.
@@ -719,6 +737,46 @@ private struct Sidebar: View {
         } isTargeted: { targeted in
             isDropTargeted = targeted
         }
+        .sheet(isPresented: $viewState.isSavingSmartFilter) {
+            SmartFilterForm(
+                filter: $smartFilterDraft,
+                scopeTitle: scopeTitle(smartFilterDraft.scopeSelection),
+                save: {
+                    viewState.isSavingSmartFilter = false
+                    viewState.saveSmartFilter(smartFilterDraft, catalog: catalog)
+                },
+                cancel: { viewState.isSavingSmartFilter = false }
+            )
+            .specimenSheet(background: settings.previewBackgroundColor, text: settings.previewTextColor)
+        }
+        .onChange(of: viewState.isSavingSmartFilter) { _, saving in
+            guard saving else { return }
+            smartFilterDraft = viewState.smartFilterDraft(catalog: catalog)
+            // The form opens from the section's header, which must be shown.
+            if !settings.showSmartFiltersSection { settings.showSmartFiltersSection = true }
+            smartFiltersExpanded = true
+        }
+        .alert(String(localized: "Rename Smart Filter"), isPresented: renameSmartFilterAlertPresented) {
+            TextField(String(localized: "Name"), text: $renamedSmartFilterName)
+            Button(String(localized: "Rename")) {
+                if let id = smartFilterBeingRenamed { catalog.renameSmartFilter(id, to: renamedSmartFilterName) }
+                smartFilterBeingRenamed = nil
+            }
+            Button(String(localized: "Cancel"), role: .cancel) { smartFilterBeingRenamed = nil }
+        }
+        .alert(String(localized: "Save as Tag"), isPresented: $isSavingCollectionAsTag) {
+            TextField(String(localized: "Name"), text: $collectionTagName)
+            Button(String(localized: "Save")) {
+                if let tag = catalog.saveQuickCollection(asTag: collectionTagName) {
+                    if !settings.showTagsSection { settings.showTagsSection = true }
+                    tagsExpanded = true
+                    viewState.librarySelection = .tag(tag)
+                }
+            }
+            Button(String(localized: "Cancel"), role: .cancel) {}
+        } message: {
+            Text(String(localized: "The fonts in the Quick Collection get this tag. An existing tag with the same name is added to."))
+        }
         .alert(String(localized: "Rename Tag"), isPresented: renameTagAlertPresented) {
             TextField(String(localized: "Name"), text: $renamedTagName)
             Button(String(localized: "Rename")) { commitTagRename() }
@@ -736,12 +794,159 @@ private struct Sidebar: View {
         }
     }
 
-    private func sectionRow(_ section: LibrarySection) -> some View {
+    private func sectionRow(
+        _ section: LibrarySection,
+        pulse: Int = 0,
+        addTarget: SidebarAddTarget? = nil,
+        acceptingFamilies perform: (([FontFamilyDrag]) -> Bool)? = nil
+    ) -> some View {
         let selection = LibrarySelection.section(section)
-        return SidebarLabel(title: section.title, icon: section.icon)
+        return SidebarLabel(title: section.title, icon: section.icon, pulse: pulse)
+            .modifier(FamilyDropTarget(target: addTarget, perform: perform))
             .background(TableRowEmphasisConfigurator())
             .badge(selectedCount(for: selection))
             .tag(selection)
+    }
+
+    /// Starring happens on a font row, away from the sidebar, so the row
+    /// acknowledges each font it receives the way the Quick Collection does.
+    private var favoritesRow: some View {
+        sectionRow(.favorites, pulse: favoritesPulse, addTarget: .favorites) { drops in
+            let added = droppedFamilies(drops).filter { !catalog.isFavorite($0) }
+            catalog.setFavorite(true, families: added)
+            AddFeedback.show(added, addedTo: .favorites, title: SidebarAddTarget.favorites.addedTitle)
+            return !drops.isEmpty
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .sidebarAddArrived)) { note in
+            if note.object as? SidebarAddTarget == .favorites { favoritesPulse += 1 }
+        }
+    }
+
+    /// The families named by dropped font rows, once each. Rows of a family's
+    /// styles name their family, so dropping several styles adds it once.
+    private func droppedFamilies(_ drops: [FontFamilyDrag]) -> [FontFamily] {
+        var seen = Set<FontFamily.ID>()
+        return drops.flatMap(\.familyIDs).compactMap { id in
+            guard seen.insert(id).inserted else { return nil }
+            return catalog.familyByID[id]
+        }
+    }
+
+    /// Tags every dropped family and acknowledges the drop on the tag's row
+    /// when anything changed.
+    private func dropFamilies(_ drops: [FontFamilyDrag], onTag tag: String) -> Bool {
+        let families = droppedFamilies(drops)
+        guard !families.isEmpty else { return false }
+        let added = families.filter { catalog.addTag(tag, to: $0) }
+        AddFeedback.show(added, addedTo: .tag(tag), title: SidebarAddTarget.tag(tag).addedTitle)
+        return true
+    }
+
+    /// The Quick Collection row: candidates are added from a font row's
+    /// context menu, then kept as a tag or cleared from here.
+    private var quickCollectionRow: some View {
+        sectionRow(.quickCollection, pulse: quickCollectionPulse, addTarget: .quickCollection) { drops in
+            let added = droppedFamilies(drops).filter { !catalog.isInQuickCollection($0) }
+            catalog.setInQuickCollection(true, families: added)
+            AddFeedback.show(added, addedTo: .quickCollection, title: SidebarAddTarget.quickCollection.addedTitle)
+            return !drops.isEmpty
+        }
+            // Adding happens away from the sidebar, so the row acknowledges
+            // what it received when the flying font lands.
+            .onReceive(NotificationCenter.default.publisher(for: .sidebarAddArrived)) { note in
+                if note.object as? SidebarAddTarget == .quickCollection { quickCollectionPulse += 1 }
+            }
+            .contextMenu {
+                Button(String(localized: "Save as Tag…")) {
+                    collectionTagName = ""
+                    isSavingCollectionAsTag = true
+                }
+                .disabled(catalog.fontCount(for: .section(.quickCollection)) == 0)
+                Divider()
+                Button(String(localized: "Clear Quick Collection"), role: .destructive) {
+                    catalog.clearQuickCollection()
+                }
+                .disabled(catalog.quickCollection.isEmpty)
+            }
+    }
+
+    private var smartFiltersSection: some View {
+        Section {
+            // Like Tags, an empty section shows only its header, whose +
+            // saves the current filters.
+            if smartFiltersExpanded {
+                ForEach(catalog.smartFilters) { filter in
+                    SidebarLabel(title: filter.name, systemImage: SmartFilter.symbolName)
+                        .background(TableRowEmphasisConfigurator())
+                        .badge(selectedCount(for: .smartFilter(filter.id)))
+                        .tag(LibrarySelection.smartFilter(filter.id))
+                        .help(smartFilterSummary(filter))
+                        .contextMenu {
+                            Button(String(localized: "Rename Smart Filter…")) {
+                                renamedSmartFilterName = filter.name
+                                smartFilterBeingRenamed = filter.id
+                            }
+                            Divider()
+                            Button(String(localized: "Delete Smart Filter"), role: .destructive) {
+                                if viewState.librarySelection == .smartFilter(filter.id) {
+                                    viewState.librarySelection = filter.scopeSelection
+                                }
+                                catalog.deleteSmartFilter(filter.id)
+                            }
+                        }
+                }
+            }
+        } header: {
+            HStack(spacing: 8) {
+                Text(String(localized: "Smart Filters"))
+                    .foregroundStyle(sidebarMutedInk)
+                Spacer(minLength: 0)
+                headerControls {
+                    Button {
+                        viewState.isSavingSmartFilter = true
+                    } label: {
+                        SmartFilterAddSymbol()
+                    }
+                    .frame(width: 24, height: 24)
+                    .disabled(!viewState.canSaveSmartFilter)
+                    .help(String(localized: "New Smart Filter"))
+                    .accessibilityLabel(String(localized: "New Smart Filter"))
+                    .revealedOnHover(isSmartFiltersHeaderHovered)
+
+                    disclosureButton(isExpanded: $smartFiltersExpanded, title: String(localized: "Smart Filters"))
+                }
+            }
+            .padding(.trailing, 12)
+            .contentShape(Rectangle())
+            .onHover { isSmartFiltersHeaderHovered = $0 }
+        }
+    }
+
+    /// What a smart filter keeps, for its row's help tag.
+    private func smartFilterSummary(_ filter: SmartFilter) -> String {
+        var parts = [scopeTitle(filter.scopeSelection)]
+        if !filter.query.isEmpty { parts.append(String(localized: "Search: “\(filter.query)”")) }
+        if let category = filter.category { parts.append(String(localized: "Category: \(category.title)")) }
+        if filter.activationFilter != .all { parts.append(String(localized: "Status: \(filter.activationFilter.title)")) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// The sidebar name of a destination.
+    private func scopeTitle(_ selection: LibrarySelection) -> String {
+        switch selection {
+        case .section(let section): section.title
+        case .systemScope(let scope): scope.title
+        case .folder(let url): url.lastPathComponent
+        case .tag(let tag): tag
+        case .smartFilter(let id): catalog.smartFilter(withID: id)?.name ?? String(localized: "Smart Filter")
+        }
+    }
+
+    private var renameSmartFilterAlertPresented: Binding<Bool> {
+        Binding(
+            get: { smartFilterBeingRenamed != nil },
+            set: { if !$0 { smartFilterBeingRenamed = nil } }
+        )
     }
 
     /// The Mixed Fonts row carries its add button, like the Folders and Tags
@@ -798,6 +1003,13 @@ private struct Sidebar: View {
 
     private func selectedCount(for selection: LibrarySelection) -> Int {
         guard viewState.librarySelection == selection else { return 0 }
+        if case .smartFilter = selection {
+            // A smart filter's count is the list it shows; counting it apart
+            // would filter the whole library again.
+            guard viewState.presentedRequest?.selection == selection,
+                  let output = viewState.presentedOutput, !output.sectionIsEmpty else { return 0 }
+            return output.families.count
+        }
         return catalog.fontCount(for: selection)
     }
 
@@ -980,6 +1192,7 @@ private struct FontLibraryView: View {
             leadsStyleRows: !styleRows(of: family).isEmpty,
             groupVeilColor: groupVeilColor,
             isFavorite: catalog.isFavorite(family),
+            isTemporarilyActive: catalog.isTemporarilyActive(family),
             variations: settings.variationValues(for: family.faces),
             toggleExpanded: { toggleExpanded(family) },
             toggleFavorite: {
@@ -989,7 +1202,9 @@ private struct FontLibraryView: View {
                 catalog.setFavorite(!targets.allSatisfy { catalog.isFavorite($0) }, families: targets)
             },
             toggleEnabled: {
-                setEnabled(!family.isEnabled || family.isPartiallyEnabled, families: [family])
+                // Option-click activates only until TypeCase quits.
+                setEnabled(!family.isEnabled || family.isPartiallyEnabled, families: [family],
+                           temporarily: NSEvent.modifierFlags.contains(.option))
             },
             loadVariableInfo: { await catalog.variableInfo(for: $0) },
             setVariation: { value, tag, face in
@@ -1022,9 +1237,13 @@ private struct FontLibraryView: View {
             isLast: isLast,
             selectionTint: selectionTint,
             groupVeilColor: groupVeilColor,
+            isTemporarilyActive: catalog.isTemporarilyActive(face),
             variations: settings.variationValues(for: face),
             toggleExpanded: { toggleExpanded(family) },
-            toggleEnabled: { setEnabled(!face.isInstalled, faces: [face], in: family) }
+            toggleEnabled: {
+                setEnabled(!face.isInstalled, faces: [face], in: family,
+                           temporarily: NSEvent.modifierFlags.contains(.option))
+            }
         )
         .equatable()
     }
@@ -1062,6 +1281,12 @@ private struct FontLibraryView: View {
                             expanded: expandedFamilyIDs, styles: styleListFamilyIDs
                         ), alignment: .topLeading)
                         .tag(row.id)
+                        // Dragged into another app, a row drops the font's
+                        // name, in the form chosen in Settings.
+                        .itemProvider { dragItem(for: row) }
+                        .background {
+                            if case .family(let family) = row { AddFeedbackSource(familyID: family.id) }
+                        }
                         .listRowSeparator(row.isStyle ? .hidden : .automatic, edges: .top)
                         .listRowSeparator(continuesStyleGroup(row) ? .hidden : .automatic, edges: .bottom)
                         .listRowInsets(.top, row.isStyle ? 0 : nil)
@@ -1257,6 +1482,13 @@ private struct FontLibraryView: View {
             Button(String(localized: "Activate \(targets.count) Fonts")) {
                 setEnabled(true, families: targets)
             }
+            // Also turns a temporary activation into a lasting one.
+            .disabled(catalog.isUpdatingActivation
+                      || !(targets.contains(where: \.canActivate) || catalog.hasTemporaryActivation(in: targets)))
+
+            Button(String(localized: "Activate \(targets.count) Fonts Until Quit")) {
+                setEnabled(true, families: targets, temporarily: true)
+            }
             .disabled(catalog.isUpdatingActivation || !targets.contains(where: \.canActivate))
 
             Button(String(localized: "Deactivate \(targets.count) Fonts")) {
@@ -1267,7 +1499,9 @@ private struct FontLibraryView: View {
             Divider()
 
             Button {
-                catalog.setFavorite(true, families: targets)
+                let added = targets.filter { !catalog.isFavorite($0) }
+                catalog.setFavorite(true, families: added)
+                AddFeedback.show(added, addedTo: .favorites, title: SidebarAddTarget.favorites.addedTitle)
             } label: {
                 Label(String(localized: "Add to Favorites"), systemImage: "star")
             }
@@ -1279,6 +1513,22 @@ private struct FontLibraryView: View {
                 Label(String(localized: "Remove from Favorites"), systemImage: "star.slash")
             }
             .disabled(!targets.contains { catalog.isFavorite($0) })
+
+            Button {
+                let added = targets.filter { !catalog.isInQuickCollection($0) }
+                catalog.setInQuickCollection(true, families: added)
+                AddFeedback.show(added, addedTo: .quickCollection, title: SidebarAddTarget.quickCollection.addedTitle)
+            } label: {
+                Label(String(localized: "Add to Quick Collection"), systemImage: "tray.and.arrow.down")
+            }
+            .disabled(targets.allSatisfy { catalog.isInQuickCollection($0) })
+
+            Button {
+                catalog.setInQuickCollection(false, families: targets)
+            } label: {
+                Label(String(localized: "Remove from Quick Collection"), systemImage: "tray.and.arrow.up")
+            }
+            .disabled(!targets.contains { catalog.isInQuickCollection($0) })
 
             Divider()
 
@@ -1310,6 +1560,41 @@ private struct FontLibraryView: View {
             }
             .disabled(targets.count != 1)
         }
+    }
+
+    /// The drag item of a row: its font's name as plain text for other apps,
+    /// and its family for the sidebar's Favorites, Quick Collection and tags.
+    /// The list drags each selected row with its own item.
+    private func dragItem(for row: FontLibraryRow) -> NSItemProvider {
+        let text: String
+        switch row {
+        case .family(let family): text = settings.dragNameFormat.text(for: family)
+        case .style(let family, let face, _): text = settings.dragNameFormat.text(for: family, face: face)
+        }
+        let provider = NSItemProvider(object: text as NSString)
+        provider.register(FontFamilyDrag(familyIDs: [row.family.id]))
+
+        let family = row.family
+        let face: FontFace?
+        let name: String
+        switch row {
+        case .family:
+            face = family.previewFace
+            name = family.name
+        case .style(_, let styleFace, _):
+            face = styleFace
+            name = "\(family.name) \(styleFace.styleName)"
+        }
+        let specimen = settings.effectivePreviewText(for: family, entered: viewState.listPreviewText)
+        let background = settings.previewBackgroundColor
+        let ink = settings.previewTextColor
+        FontRowDragImage.record { count in
+            FontDragPreview(
+                name: name, text: specimen, face: face, count: count,
+                backgroundColor: background, textColor: ink
+            )
+        }
+        return provider
     }
 
     /// The Mixed Fonts list's selection holds pair ids only.
@@ -1557,6 +1842,7 @@ private struct FontLibraryView: View {
             if let provider = section.provider { return String(localized: "No \(provider.title)") }
             switch section {
             case .favorites: return String(localized: "No favorites yet")
+            case .quickCollection: return String(localized: "The Quick Collection is empty")
             case .local: return String(localized: "No local fonts")
             case .duplicates: return String(localized: "No duplicates")
             default: return String(localized: "No fonts")
@@ -1564,6 +1850,9 @@ private struct FontLibraryView: View {
         case .folder(let folder): return String(localized: "No fonts in \(folder.lastPathComponent)")
         case .systemScope(let scope): return String(localized: "No fonts for \(scope.title)")
         case .tag(let tag): return String(localized: "No fonts tagged “\(tag)”")
+        case .smartFilter(let id):
+            let name = catalog.smartFilter(withID: id)?.name ?? String(localized: "Smart Filter")
+            return String(localized: "No fonts match “\(name)”")
         }
     }
 
@@ -1573,6 +1862,7 @@ private struct FontLibraryView: View {
             if let provider = section.provider { return provider.emptyMessage }
             switch section {
             case .favorites: return String(localized: "Select a font and click the star to keep it here.")
+            case .quickCollection: return String(localized: "Gather candidates here with Add to Quick Collection in a font’s context menu, then keep them as a tag.")
             case .local: return String(localized: "Add a folder that contains font files to browse them without installing.")
             case .duplicates: return String(localized: "No font file shares a PostScript name with another file.")
             default: return String(localized: "Change the search text or filters.")
@@ -1580,6 +1870,7 @@ private struct FontLibraryView: View {
         case .folder: return String(localized: "This folder does not contain any supported font files.")
         case .systemScope: return String(localized: "No fonts were found in this installation scope.")
         case .tag: return String(localized: "Assign the tag to a font from the row’s context menu, or delete the tag in the sidebar.")
+        case .smartFilter: return String(localized: "No font in its destination matches the saved search and filters.")
         }
     }
 
@@ -1591,12 +1882,12 @@ private struct FontLibraryView: View {
 
     /// Enables or disables the managed files behind the families and registers
     /// the change with the window's undo manager.
-    private func setEnabled(_ enabled: Bool, families: [FontFamily]) {
-        catalog.setEnabled(enabled, families: families, undoManager: activeUndoManager)
+    private func setEnabled(_ enabled: Bool, families: [FontFamily], temporarily: Bool = false) {
+        catalog.setEnabled(enabled, families: families, temporarily: temporarily, undoManager: activeUndoManager)
     }
 
-    private func setEnabled(_ enabled: Bool, faces: [FontFace], in family: FontFamily) {
-        catalog.setEnabled(enabled, faces: faces, in: family, undoManager: activeUndoManager)
+    private func setEnabled(_ enabled: Bool, faces: [FontFace], in family: FontFamily, temporarily: Bool = false) {
+        catalog.setEnabled(enabled, faces: faces, in: family, temporarily: temporarily, undoManager: activeUndoManager)
     }
 
     /// Toggles an existing tag on every targeted family; the menu shows a
@@ -1605,12 +1896,11 @@ private struct FontLibraryView: View {
         Binding(
             get: { families.allSatisfy { catalog.hasTag(tag, in: $0) } },
             set: { isOn in
-                for family in families {
-                    if isOn {
-                        catalog.addTag(tag, to: family)
-                    } else {
-                        catalog.removeTag(tag, from: family)
-                    }
+                if isOn {
+                    let added = families.filter { catalog.addTag(tag, to: $0) }
+                    AddFeedback.show(added, addedTo: .tag(tag), title: SidebarAddTarget.tag(tag).addedTitle)
+                } else {
+                    for family in families { catalog.removeTag(tag, from: family) }
                 }
             }
         )
@@ -2048,14 +2338,115 @@ struct LibraryTableProbe: NSViewRepresentable {
 /// time; every other row keeps its clock paused. The structure stays the
 /// same either way, so a row starting to fade keeps its drawn content.
 extension EnvironmentValues {
-    /// The ring AppKit draws around a right-clicked list row; `nil` keeps
-    /// the system's accent-colored one.
-    @Entry var contextMenuRing: Color? = nil
-
     /// The tint of an active font's indicator: the complement of the canvas
     /// color (see `Color.activationTint`), or system green on the default
     /// canvas. An inactive one keeps a faint outline in the text color.
     @Entry var activationTint: Color = .green
+}
+
+/// The Smart Filters header's add button: the filter symbol with a plus
+/// badge, in the manner of `folder.badge.plus` beside it.
+private struct SmartFilterAddSymbol: View {
+    var body: some View {
+        Image(systemName: SmartFilter.symbolName)
+            // Cut the badge's place out of the symbol, so the plus reads on
+            // any canvas color without a backing fill.
+            .mask {
+                Rectangle()
+                    .overlay(alignment: .bottomTrailing) {
+                        Circle()
+                            .frame(width: 10, height: 10)
+                            .offset(x: 3, y: 3)
+                            .blendMode(.destinationOut)
+                    }
+                    .compositingGroup()
+            }
+            .overlay(alignment: .bottomTrailing) {
+                Image(systemName: "plus.circle.fill")
+                    .font(.system(size: 8, weight: .bold))
+                    .offset(x: 3, y: 3)
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+/// Makes a smart filter: its name, the search text, category, and status
+/// that narrow its destination. It opens with the window's current filters.
+private struct SmartFilterForm: View {
+    @Binding var filter: SmartFilter
+    let scopeTitle: String
+    let save: () -> Void
+    let cancel: () -> Void
+    @FocusState private var nameFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(String(localized: "New Smart Filter"))
+                .font(.headline)
+            Form {
+                TextField(String(localized: "Name"), text: $filter.name,
+                          prompt: Text(filter.suggestedName.isEmpty ? String(localized: "Smart Filter") : filter.suggestedName))
+                    .focused($nameFocused)
+                LabeledContent(String(localized: "Fonts In")) {
+                    Text(scopeTitle)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                TextField(String(localized: "Search"), text: $filter.query,
+                          prompt: Text(String(localized: "Name, maker, or tag")))
+                Picker(String(localized: "Category"), selection: $filter.category) {
+                    Text(String(localized: "All Categories")).tag(FontCategory?.none)
+                    Divider()
+                    ForEach(FontCategory.allCases) { category in
+                        Text(category.title).tag(FontCategory?.some(category))
+                    }
+                }
+                Picker(String(localized: "Status"), selection: activation) {
+                    ForEach(ActivationFilter.allCases) { status in
+                        Text(status.title).tag(status)
+                    }
+                }
+            }
+            Text(String(localized: "Enter search text, or choose a category or status."))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .opacity(filter.hasCriteria ? 0 : 1)
+                .accessibilityHidden(filter.hasCriteria)
+            HStack {
+                Spacer()
+                Button(String(localized: "Cancel"), action: cancel)
+                    .keyboardShortcut(.cancelAction)
+                Button(String(localized: "Save")) {
+                    filter.query = filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if filter.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        filter.name = filter.suggestedName
+                    }
+                    save()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!filter.hasCriteria)
+            }
+        }
+        .padding(24)
+        .frame(width: 420)
+        .defaultFocus($nameFocused, true)
+    }
+
+    private var activation: Binding<ActivationFilter> {
+        Binding(get: { filter.activationFilter }, set: { filter.activation = $0.rawValue })
+    }
+}
+
+/// The activation indicator's temporary state, shared by family and style rows.
+private enum ActivationSymbol {
+    /// A filled dot inside a dashed ring: active, but not for good.
+    static let temporary = "circle.dashed.inset.filled"
+    static var temporaryHelp: String {
+        String(localized: "Active until TypeCase quits — click to deactivate")
+    }
+    static var activateHelp: String {
+        String(localized: "Activate — Option-click to activate until TypeCase quits")
+    }
 }
 
 /// An inactive indicator's outline: the text color, faint.
@@ -2079,6 +2470,8 @@ private struct FontFamilyRow: View, Equatable {
     let leadsStyleRows: Bool
     let groupVeilColor: Color?
     let isFavorite: Bool
+    /// Every active style is active only until TypeCase quits.
+    let isTemporarilyActive: Bool
     let variations: [FontFace.ID: [UInt32: Double]]
     let toggleExpanded: () -> Void
     let toggleFavorite: () -> Void
@@ -2111,6 +2504,7 @@ private struct FontFamilyRow: View, Equatable {
             && lhs.leadsStyleRows == rhs.leadsStyleRows
             && lhs.groupVeilColor == rhs.groupVeilColor
             && lhs.isFavorite == rhs.isFavorite
+            && lhs.isTemporarilyActive == rhs.isTemporarilyActive
             && lhs.variations == rhs.variations
     }
 
@@ -2262,6 +2656,7 @@ private struct FontFamilyRow: View, Equatable {
 
     private var activationSymbol: String {
         if family.isPartiallyEnabled { return "circle.lefthalf.filled" }
+        if isTemporarilyActive { return ActivationSymbol.temporary }
         return family.isEnabled ? "circle.fill" : "circle"
     }
 
@@ -2271,7 +2666,8 @@ private struct FontFamilyRow: View, Equatable {
 
     private var activationHelp: String {
         if family.isPartiallyEnabled { return String(localized: "Some styles are disabled — click to enable all") }
-        return family.isEnabled ? String(localized: "Deactivate") : String(localized: "Activate")
+        if isTemporarilyActive { return ActivationSymbol.temporaryHelp }
+        return family.isEnabled ? String(localized: "Deactivate") : ActivationSymbol.activateHelp
     }
 
 }
@@ -2319,6 +2715,7 @@ private struct FontStyleRow: View, Equatable {
     let isLast: Bool
     let selectionTint: Color?
     let groupVeilColor: Color?
+    let isTemporarilyActive: Bool
     let variations: [UInt32: Double]?
     let toggleExpanded: () -> Void
     let toggleEnabled: () -> Void
@@ -2339,7 +2736,18 @@ private struct FontStyleRow: View, Equatable {
             && lhs.isLast == rhs.isLast
             && lhs.selectionTint == rhs.selectionTint
             && lhs.groupVeilColor == rhs.groupVeilColor
+            && lhs.isTemporarilyActive == rhs.isTemporarilyActive
             && lhs.variations == rhs.variations
+    }
+
+    private var activationSymbol: String {
+        if isTemporarilyActive { return ActivationSymbol.temporary }
+        return face.isInstalled ? "circle.fill" : "circle"
+    }
+
+    private var activationHelp: String {
+        if isTemporarilyActive { return ActivationSymbol.temporaryHelp }
+        return face.isInstalled ? String(localized: "Deactivate") : ActivationSymbol.activateHelp
     }
 
     var body: some View {
@@ -2347,13 +2755,14 @@ private struct FontStyleRow: View, Equatable {
             HStack(spacing: 8) {
                 if face.isManaged {
                     Button(action: toggleEnabled) {
-                        Image(systemName: face.isInstalled ? "circle.fill" : "circle")
+                        Image(systemName: activationSymbol)
                             .font(.callout)
                             .foregroundStyle(face.isInstalled ? activationTint : inactiveActivationInk(previewTextColor))
                     }
                     .buttonStyle(.borderless)
                     .disabled(isUpdatingActivation)
-                    .help(face.isInstalled ? String(localized: "Deactivate") : String(localized: "Activate"))
+                    .accessibilityLabel(activationHelp)
+                    .help(activationHelp)
                     .frame(width: 16)
                 } else {
                     ActivationLock(hint: lockHint, ink: previewTextColor)
@@ -2426,14 +2835,12 @@ struct TableRowEmphasisConfigurator: NSViewRepresentable {
         let view = Probe()
         view.isEmphasized = isEmphasized
         view.hidesSelectionHighlight = hidesSelectionHighlight
-        view.contextMenuRing = context.environment.contextMenuRing
         return view
     }
 
     func updateNSView(_ view: Probe, context: Context) {
         view.isEmphasized = isEmphasized
         view.hidesSelectionHighlight = hidesSelectionHighlight
-        view.contextMenuRing = context.environment.contextMenuRing
         view.attach()
     }
 
@@ -2444,7 +2851,6 @@ struct TableRowEmphasisConfigurator: NSViewRepresentable {
     final class Probe: NSView {
         var isEmphasized = false
         var hidesSelectionHighlight = false
-        var contextMenuRing: Color?
         weak var observedRow: NSTableRowView?
         var observations: [NSKeyValueObservation] = []
         private var systemSelectionStyle: NSTableView.SelectionHighlightStyle?
@@ -2494,10 +2900,10 @@ struct TableRowEmphasisConfigurator: NSViewRepresentable {
                 systemSelectionStyle = nil
             }
             if row.isEmphasized != isEmphasized { row.isEmphasized = isEmphasized }
-            // The right-click ring takes the specimen text color on a custom
-            // palette; with the system's colors it stays the system's.
+            // The selection already shows what a right-click acts on, so the
+            // list draws no ring around the clicked rows.
             if let table = row.superview as? NSTableView {
-                ContextMenuHighlight.setColor(contextMenuRing.map(NSColor.init), in: table)
+                ContextMenuHighlight.hide(in: table)
             }
         }
     }
@@ -3614,29 +4020,147 @@ private struct SidebarLabel: View {
     @Environment(AppSettings.self) private var settings
     let title: String
     let icon: SourceIcon
+    /// Each increment briefly bounces the icon and draws it in the full label
+    /// color, so the row shows that something just arrived in it.
+    var pulse = 0
+    @State private var isPulsing = false
 
     init(title: String, systemImage: String) {
         self.title = title
         self.icon = .symbol(systemImage)
     }
 
-    init(title: String, icon: SourceIcon) {
+    init(title: String, icon: SourceIcon, pulse: Int = 0) {
         self.title = title
         self.icon = icon
+        self.pulse = pulse
+    }
+
+    private var ink: Color {
+        settings.previewTextColor ?? Color(nsColor: .labelColor)
+    }
+
+    private var mutedInk: Color {
+        settings.previewTextColor?.opacity(0.6) ?? Color(nsColor: .secondaryLabelColor)
     }
 
     var body: some View {
         Label {
             Text(title)
-                .foregroundStyle(settings.previewTextColor ?? Color(nsColor: .labelColor))
+                .foregroundStyle(ink)
         } icon: {
             SidebarIcon(icon: icon)
-                .foregroundStyle(settings.previewTextColor?.opacity(0.6) ?? Color(nsColor: .secondaryLabelColor))
+                .foregroundStyle(isPulsing ? ink : mutedInk)
+                .symbolEffect(.bounce, options: .nonRepeating, value: pulse)
+        }
+        .task(id: pulse) {
+            guard pulse > 0 else { return }
+            withAnimation(.easeOut(duration: 0.12)) { isPulsing = true }
+            try? await Task.sleep(for: .seconds(0.6))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.4)) { isPulsing = false }
         }
         // Sidebar and OutlineGroup can otherwise reduce nested rows to the
         // smaller hierarchical style. Pin every navigation label to the same
         // AppKit system size while preserving indentation.
         .font(.system(size: NSFont.systemFontSize))
+    }
+}
+
+/// Lets a sidebar row take font rows dragged from the library. While a drag
+/// hovers over it, the whole row is shaded in the shape of its selection.
+/// Without an action the row is unchanged.
+private struct FamilyDropTarget: ViewModifier {
+    @Environment(AppSettings.self) private var settings
+    var target: SidebarAddTarget? = nil
+    let perform: (([FontFamilyDrag]) -> Bool)?
+    @State private var isTargeted = false
+
+    func body(content: Content) -> some View {
+        if let perform {
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .background(TableRowDropHighlight(
+                    target: target,
+                    isTargeted: isTargeted,
+                    color: NSColor(settings.previewTextColor ?? Color(nsColor: .labelColor)).withAlphaComponent(0.14)
+                ))
+                .dropDestination(for: FontFamilyDrag.self) { drops, _ in
+                    perform(drops)
+                } isTargeted: { targeted in
+                    isTargeted = targeted
+                }
+        } else {
+            content
+        }
+    }
+}
+
+/// Shades the enclosing table row behind its content, in the rounded shape
+/// of the sidebar's selection. AppKit's own drop-target state is not used:
+/// the sidebar list resets it while a drag moves, and the two fought into a
+/// flicker.
+private struct TableRowDropHighlight: NSViewRepresentable {
+    let target: SidebarAddTarget?
+    let isTargeted: Bool
+    let color: NSColor
+
+    private static let identifier = NSUserInterfaceItemIdentifier("TypeCaseDropHighlight")
+
+    func makeNSView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.configuration = self
+        return probe
+    }
+
+    func updateNSView(_ probe: Probe, context: Context) {
+        probe.configuration = self
+        probe.apply()
+    }
+
+    /// Applies the highlight once it sits inside its row; SwiftUI can update
+    /// the representable before AppKit has placed it there.
+    final class Probe: NSView {
+        var configuration: TableRowDropHighlight?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+        }
+
+        func apply() {
+            guard let configuration else { return }
+            var ancestor = superview
+            while let current = ancestor {
+                if let row = current as? NSTableRowView {
+                    configuration.apply(to: row)
+                    return
+                }
+                ancestor = current.superview
+            }
+        }
+    }
+
+    fileprivate func apply(to row: NSTableRowView) {
+        // The row is also where fonts added to it fly to.
+        if let target { AddFeedback.register(row, for: target) }
+        let highlight = row.subviews.first { $0.identifier == Self.identifier } ?? {
+            let highlight = NSView()
+            highlight.identifier = Self.identifier
+            highlight.wantsLayer = true
+            highlight.layer?.cornerRadius = 8
+            highlight.layer?.cornerCurve = .continuous
+            highlight.autoresizingMask = [.width, .height]
+            // The sidebar's selection is inset 10 pt from each side.
+            highlight.frame = row.bounds.insetBy(dx: 10, dy: 0)
+            row.addSubview(highlight, positioned: .below, relativeTo: nil)
+            return highlight
+        }()
+        highlight.layer?.backgroundColor = color.cgColor
+        // A selected row is already shaded in this shape; adding the drop
+        // shade on top of it doubled the fill.
+        highlight.isHidden = !isTargeted || row.isSelected
     }
 }
 
@@ -3904,6 +4428,10 @@ private struct FolderActivationActions: View {
         let files = catalog.activationStates(in: folder)
         Button(String(localized: "Activate All Fonts")) {
             catalog.setEnabled(true, in: folder, undoManager: undoManager)
+        }
+        .disabled(catalog.isLoading || catalog.isUpdatingActivation || !files.contains { !$0.enabled || $0.temporary })
+        Button(String(localized: "Activate All Fonts Until Quit")) {
+            catalog.setEnabled(true, in: folder, temporarily: true, undoManager: undoManager)
         }
         .disabled(catalog.isLoading || catalog.isUpdatingActivation || !files.contains { !$0.enabled })
         Button(String(localized: "Deactivate All Fonts")) {

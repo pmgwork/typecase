@@ -60,6 +60,18 @@ private struct GeneralSettingsView: View {
             }
 
             Section {
+                Picker(String(localized: "Dragging a font gives"), selection: $settings.dragNameFormat) {
+                    ForEach(FontNameFormat.allCases) { format in
+                        Text(format.title).tag(format)
+                    }
+                }
+            } header: {
+                Text(String(localized: "Drag and Drop"))
+            } footer: {
+                Text(String(localized: "Drag a font from the list into a text field or a design app to enter its name."))
+            }
+
+            Section {
                 Toggle(String(localized: "Receive beta updates"), isOn: $updater.receivesBetaUpdates)
                     .toggleStyle(.switch)
                 Toggle(String(localized: "Automatically check for updates"), isOn: Binding(
@@ -142,6 +154,11 @@ private struct SidebarSettingsView: View {
                     isOn: $settings.showFavoritesSection
                 )
                 SidebarItemToggle(
+                    title: LibrarySection.quickCollection.title,
+                    icon: LibrarySection.quickCollection.icon,
+                    isOn: $settings.showQuickCollectionSection
+                )
+                SidebarItemToggle(
                     title: LibrarySection.mixed.title,
                     icon: LibrarySection.mixed.icon,
                     isOn: $settings.showMixedSection
@@ -171,6 +188,8 @@ private struct SidebarSettingsView: View {
                         )
                     )
                 }
+                SidebarItemToggle(title: String(localized: "Smart Filters"), systemImage: SmartFilter.symbolName,
+                                  isOn: $settings.showSmartFiltersSection)
                 SidebarItemToggle(title: String(localized: "Tags"), systemImage: "tag", isOn: $settings.showTagsSection)
             }
         }

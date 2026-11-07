@@ -77,6 +77,8 @@ nonisolated struct LibraryFilterSnapshot: Sendable {
     let duplicatesByFamily: [FontFamily.ID: [FontDuplicate]]
     let files: [URL: CachedFontFile]
     let mixedPairs: [FontPair]
+    var smartFilters: [SmartFilter.ID: SmartFilter] = [:]
+    var quickCollection: Set<FontFamily.ID> = []
     var coverageMatches: Set<FontFamily.ID>? = nil
 
     static func compute(_ snapshot: Self, _ request: LibraryFilterRequest) async throws -> LibraryFilterMatches {
@@ -88,12 +90,24 @@ nonisolated struct LibraryFilterSnapshot: Sendable {
         if request.selection == .section(.mixed) { return try filterMixedPairs(request) }
         let query = request.query
         let coverageFilter = coverageMatches
+        // A smart filter narrows its own destination with its saved criteria;
+        // the toolbar's search and filters still apply on top. A deleted one
+        // matches nothing.
+        let smartFilter: SmartFilter? = {
+            if case .smartFilter(let id) = request.selection { return smartFilters[id] }
+            return nil
+        }()
+        let isMissingSmartFilter: Bool = {
+            if case .smartFilter = request.selection { return smartFilter == nil }
+            return false
+        }()
+        let selection = smartFilter?.scopeSelection ?? request.selection
         let selectedFolder: URL? = {
-            if case .folder(let folder) = request.selection { return folder.standardizedFileURL }
+            if case .folder(let folder) = selection { return folder.standardizedFileURL }
             return nil
         }()
         let selectedTagIDs: Set<FontFamily.ID>? = {
-            if case .tag(let tag) = request.selection {
+            if case .tag(let tag) = selection {
                 return taggedFamilyIDs[tag.lowercased()] ?? []
             }
             return nil
@@ -101,28 +115,19 @@ nonisolated struct LibraryFilterSnapshot: Sendable {
 
         var matches: [FontFamily] = []
         var sectionMatches = 0
-        for (index, family) in families.enumerated() {
+        for (index, family) in families.enumerated() where !isMissingSmartFilter {
             if index.isMultiple(of: 64) { try Task.checkCancellation() }
-            guard matchesSection(family, selection: request.selection, folder: selectedFolder, tagIDs: selectedTagIDs) else { continue }
+            guard matchesSection(family, selection: selection, folder: selectedFolder, tagIDs: selectedTagIDs) else { continue }
+            // A smart filter's own criteria define its destination, so a
+            // font they exclude does not count toward it.
+            if let smartFilter {
+                guard passes(family, query: smartFilter.query, category: smartFilter.category,
+                              activation: smartFilter.activationFilter) else { continue }
+            }
             sectionMatches += 1
             if let coverageFilter, !coverageFilter.contains(family.id) { continue }
-            if !query.isEmpty {
-                let matchesSearch = family.name.localizedCaseInsensitiveContains(query)
-                    || family.localizedName.localizedCaseInsensitiveContains(query)
-                    || family.localizedNames.values.contains { $0.localizedCaseInsensitiveContains(query) }
-                    || family.manufacturer.localizedCaseInsensitiveContains(query)
-                    || (userTags[family.id]?.contains { $0.localizedCaseInsensitiveContains(query) } ?? false)
-                guard matchesSearch else { continue }
-            }
-            if let category = request.category, family.category != category { continue }
-            switch request.activationFilter {
-            case .all:
-                break
-            case .enabled:
-                guard family.isEnabled else { continue }
-            case .disabled:
-                guard !family.isEnabled else { continue }
-            }
+            guard passes(family, query: query, category: request.category,
+                          activation: request.activationFilter) else { continue }
             matches.append(family)
         }
 
@@ -161,6 +166,24 @@ nonisolated struct LibraryFilterSnapshot: Sendable {
 
         try Task.checkCancellation()
         return LibraryFilterMatches(families: matches, ids: matches.map(\.id), sectionIsEmpty: sectionMatches == 0)
+    }
+
+    private func passes(_ family: FontFamily, query: String, category: FontCategory?,
+                         activation: ActivationFilter) -> Bool {
+        if !query.isEmpty {
+            let matchesSearch = family.name.localizedCaseInsensitiveContains(query)
+                || family.localizedName.localizedCaseInsensitiveContains(query)
+                || family.localizedNames.values.contains { $0.localizedCaseInsensitiveContains(query) }
+                || family.manufacturer.localizedCaseInsensitiveContains(query)
+                || (userTags[family.id]?.contains { $0.localizedCaseInsensitiveContains(query) } ?? false)
+            guard matchesSearch else { return false }
+        }
+        if let category, family.category != category { return false }
+        switch activation {
+        case .all: return true
+        case .enabled: return family.isEnabled
+        case .disabled: return !family.isEnabled
+        }
     }
 
     private func addedTime(for family: FontFamily) -> TimeInterval {
@@ -205,6 +228,7 @@ nonisolated struct LibraryFilterSnapshot: Sendable {
             switch section {
             case .all: return true
             case .favorites: return favorites.contains(family.id)
+            case .quickCollection: return quickCollection.contains(family.id)
             case .system: return family.source == .system
             case .local: return family.source == .local
             case .duplicates: return duplicatesByFamily[family.id] != nil
@@ -217,6 +241,9 @@ nonisolated struct LibraryFilterSnapshot: Sendable {
             return familyFolderAncestors[family.id]?.contains(folder) ?? false
         case .tag:
             return tagIDs?.contains(family.id) ?? false
+        case .smartFilter:
+            // Resolved to the filter's own destination before matching.
+            return false
         }
     }
 }
