@@ -3,262 +3,20 @@ import CoreGraphics
 import CoreText
 import SwiftUI
 
-/// The identifier of the glyph window scene. The inspector's Browse Glyphs
-/// button opens one window per family.
-enum GlyphWindow {
-    static let id = "glyphBrowser"
-}
-
-/// The glyph window's content: resolves the family it was opened for, which
-/// can still be loading when the window is restored at launch.
-struct GlyphBrowserWindow: View {
-    @Bindable var catalog: FontCatalog
-    let familyID: FontFamily.ID?
-
-    var body: some View {
-        if let family = catalog.families.first(where: { $0.id == familyID }) {
-            GlyphBrowser(catalog: catalog, family: family)
-        } else if catalog.families.isEmpty {
-            ProgressView()
-                .frame(minWidth: 860, minHeight: 560)
-        } else {
-            ContentUnavailableView(
-                String(localized: "Font unavailable"),
-                systemImage: "textformat",
-                description: Text(String(localized: "The font is no longer in the library."))
-            )
-            .frame(minWidth: 860, minHeight: 560)
-        }
-    }
-}
-
-/// Every character a font can display, in a lazily drawn grid. Fonts that are
-/// not activated are drawn straight from their files through `FontResolver`.
-struct GlyphBrowser: View {
+/// The selected glyph's outline on its metrics, its names, and its code
+/// point: the right column of Quick Look's glyph page.
+struct GlyphDetail: View {
     let catalog: FontCatalog
+    let face: FontFace?
+    let selection: UInt32?
     @Environment(AppSettings.self) private var settings
-    let family: FontFamily
-    @State private var faceID: FontFace.ID?
-    @State private var block: GlyphBlock = .all
-    @State private var query = ""
-    @State private var inventory: GlyphInventory?
-    @State private var visibleCodePoints: [UInt32] = []
-    @State private var selection: UInt32?
-    @State private var gridWidth: CGFloat = 0
 
-    private static let cellMinimumWidth: CGFloat = 68
-    private static let cellHeight: CGFloat = 78
-    private static let glyphSize: CGFloat = 30
-    /// The size the detail specimen reads its outlines and metrics at; the
-    /// canvas scales them to fit.
+    /// The size the specimen reads its outlines and metrics at; the canvas
+    /// scales them to fit.
     private static let specimenSize: CGFloat = 100
 
-    init(catalog: FontCatalog, family: FontFamily) {
-        self.catalog = catalog
-        self.family = family
-        _faceID = State(initialValue: family.previewFace?.id)
-    }
-
-    private var face: FontFace? {
-        family.faces.first { $0.id == faceID } ?? family.previewFace
-    }
-
-    private struct FilterKey: Hashable {
-        let face: FontFace.ID?
-        let block: GlyphBlock
-        let query: String
-        let isLoaded: Bool
-    }
-
+    @ViewBuilder
     var body: some View {
-        HStack(spacing: 0) {
-            grid
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background { (settings.previewBackgroundColor ?? .clear).ignoresSafeArea() }
-            Divider()
-            detail
-                .frame(width: 300)
-                .frame(maxHeight: .infinity)
-                .background(settings.previewBackgroundColor == nil ? Color(nsColor: .controlBackgroundColor) : .clear)
-                .specimenChrome(for: settings.previewBackgroundColor)
-        }
-        .frame(minWidth: 860, minHeight: 560)
-        // The window itself takes the canvas color, so nothing white shows
-        // under the toolbar above either column.
-        .background { WindowCanvas(color: settings.previewBackgroundColor) }
-        .navigationTitle(family.name)
-        .navigationSubtitle(summary)
-        // The controls live in the window's own toolbar, where macOS draws
-        // them as Liquid Glass over the glyphs scrolling beneath; the
-        // toolbar's scroll edge effect keeps the title legible over them.
-        .toolbar {
-            ToolbarItem {
-                GlyphBlockTabs(selection: $block, counts: blockCounts)
-                    .fixedSize()
-            }
-            if family.faces.count > 1 {
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        Picker(String(localized: "Style"), selection: $faceID) {
-                            ForEach(family.faces) { face in
-                                Text(face.styleName).tag(Optional(face.id))
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text(face?.styleName ?? String(localized: "Style"))
-                                .font(.body)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .fixedSize()
-                        .padding(.horizontal, 14)
-                        .frame(minWidth: 64, minHeight: 32)
-                        .contentShape(.capsule)
-                        .glassEffect(.regular.interactive(), in: .capsule)
-                    }
-                    .menuStyle(.button)
-                    .buttonStyle(.plain)
-                    .menuIndicator(.hidden)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .accessibilityLabel(String(localized: "Style"))
-                    .help(String(localized: "Style"))
-                }
-                .sharedBackgroundVisibility(.hidden)
-            }
-        }
-        .searchable(text: $query, placement: .toolbar, prompt: String(localized: "Character, U+, or name"))
-        .task(id: face?.id) {
-            guard let face else { return }
-            inventory = nil
-            selection = nil
-            let loaded = await catalog.glyphInventory(for: face)
-            guard !Task.isCancelled else { return }
-            inventory = loaded
-            // A style without this group's characters has no tab for it.
-            if loaded.codePoints(in: block).isEmpty { block = .all }
-        }
-        .task(id: FilterKey(face: face?.id, block: block, query: query, isLoaded: inventory != nil)) {
-            guard let inventory else {
-                visibleCodePoints = []
-                return
-            }
-            // Matching Unicode names across a CJK font takes a moment, so it
-            // runs off the main actor and is dropped when the query changes.
-            let block = block, query = query
-            let matches = await Task.detached(priority: .userInitiated) {
-                inventory.codePoints(in: block, matching: query)
-            }.value
-            guard !Task.isCancelled else { return }
-            visibleCodePoints = matches
-            if let selection, !matches.contains(selection) {
-                self.selection = nil
-            }
-        }
-    }
-
-    /// Characters per group, or `nil` while the inventory loads. Groups the
-    /// face has nothing in are left out of the tabs.
-    private var blockCounts: [GlyphBlock: Int]? {
-        guard let inventory else { return nil }
-        return Dictionary(uniqueKeysWithValues: GlyphBlock.allCases.map { ($0, inventory.codePoints(in: $0).count) })
-    }
-
-    /// "Regular · 1,234 characters", or "12 of 1,234" while a search narrows it.
-    private var summary: String {
-        let style = face?.styleName ?? ""
-        guard let inventory else { return style }
-        let total = inventory.codePoints(in: block).count
-        let count = query.trimmingCharacters(in: .whitespaces).isEmpty
-            ? String(localized: "\(total) characters")
-            : String(localized: "\(visibleCodePoints.count) of \(total) characters")
-        return style.isEmpty ? count : "\(style) · \(count)"
-    }
-
-    // MARK: - Grid
-
-    @ViewBuilder
-    private var grid: some View {
-        if inventory == nil {
-            ProgressView()
-        } else if visibleCodePoints.isEmpty {
-            if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                ContentUnavailableView(
-                    String(localized: "No characters"),
-                    systemImage: "character",
-                    description: Text(String(localized: "This font has no characters in \(block.title)."))
-                )
-            } else {
-                ContentUnavailableView.search(text: query)
-            }
-        } else {
-            let font = cellFont
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    Color.clear
-                        .frame(maxWidth: .infinity, maxHeight: 0)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
-                    // LazyVGrid only builds the rows on screen, which keeps
-                    // fonts with tens of thousands of glyphs responsive.
-                    LazyVGrid(columns: gridColumns, spacing: 0) {
-                        ForEach(visibleCodePoints, id: \.self) { codePoint in
-                            GlyphCell(
-                                codePoint: codePoint,
-                                font: font,
-                                height: Self.cellHeight,
-                                isSelected: codePoint == selection,
-                                selectedInk: settings.previewBackgroundColor ?? .white
-                            )
-                            .equatable()
-                            .onTapGesture { selection = codePoint }
-                            .contextMenu { cellMenu(codePoint) }
-                        }
-                    }
-                    // Each cell draws its trailing and bottom rules; the grid
-                    // closes the outer leading and top edges.
-                    .overlay(alignment: .top) { GlyphRule(axis: .horizontal) }
-                    .overlay(alignment: .leading) { GlyphRule(axis: .vertical) }
-                }
-                .padding(16)
-            }
-            // Start each block and search from the top rather than the
-            // previous offset.
-            .id(FilterKey(face: face?.id, block: block, query: query, isLoaded: true))
-        }
-    }
-
-    @ViewBuilder
-    private func cellMenu(_ codePoint: UInt32) -> some View {
-        if let scalar = Unicode.Scalar(codePoint) {
-            Button(String(localized: "Copy Character")) { catalog.copyStrings([String(scalar)]) }
-            Button(String(localized: "Copy Code Point")) { catalog.copyStrings([Self.codePointText(codePoint)]) }
-            if let name = Self.unicodeName(scalar) {
-                Button(String(localized: "Copy Unicode Name")) { catalog.copyStrings([name]) }
-            }
-        }
-    }
-
-    /// Whole-point column widths keep every rule on a device pixel; adaptive
-    /// columns land on fractions and the hairlines blur away.
-    private var gridColumns: [GridItem] {
-        let available = max(gridWidth, Self.cellMinimumWidth)
-        let count = max(1, Int(available / Self.cellMinimumWidth))
-        let width = (available / CGFloat(count)).rounded(.down)
-        return Array(repeating: GridItem(.fixed(width), spacing: 0), count: count)
-    }
-
-    private var cellFont: Font {
-        FontResolver.shared.previewFont(
-            postScriptName: face?.postScriptName,
-            fileURL: face?.fileURL,
-            size: Self.glyphSize
-        )
-    }
-
-    // MARK: - Detail
-
-    @ViewBuilder
-    private var detail: some View {
         if let selection, let scalar = Unicode.Scalar(selection), let face {
             let character = String(scalar)
             let codePoint = Self.codePointText(selection)
@@ -359,11 +117,11 @@ struct GlyphBrowser: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private static func codePointText(_ codePoint: UInt32) -> String {
+    static func codePointText(_ codePoint: UInt32) -> String {
         "U+" + String(format: "%04X", codePoint)
     }
 
-    private static func unicodeName(_ scalar: Unicode.Scalar) -> String? {
+    static func unicodeName(_ scalar: Unicode.Scalar) -> String? {
         scalar.properties.name ?? scalar.properties.nameAlias
     }
 
@@ -386,6 +144,153 @@ struct GlyphBrowser: View {
         let advance = CTFontGetAdvancesForGlyphs(font, .horizontal, &glyph, nil, 1)
         let unitsPerEm = CGFloat(CTFontGetUnitsPerEm(font))
         return (glyph, name, Int((advance * unitsPerEm / CTFontGetSize(font)).rounded()))
+    }
+}
+
+/// Every character of one face in a lazily drawn grid: Quick Look's glyph
+/// page. Fonts that are not activated are drawn straight from their files
+/// through `FontResolver`. The caller loads the inventory and picks the group
+/// and search, so its bar can hold them. Right-click copies a character or
+/// its code point.
+struct GlyphGrid: View {
+    let catalog: FontCatalog
+    let face: FontFace
+    /// `nil` while it loads.
+    let inventory: GlyphInventory?
+    let block: GlyphBlock
+    /// A character, a code point (U+…), or part of a Unicode name.
+    var query: String = ""
+    /// The clicked glyph, shown in a `GlyphDetail` beside the grid.
+    @Binding var selection: UInt32?
+    /// Room left clear above the grid for a bar floating over it.
+    var topInset: CGFloat = 0
+    @Environment(AppSettings.self) private var settings
+    /// The characters the group and search leave, and what they were found
+    /// for, so a stale result is never shown for a new face.
+    @State private var matches: (key: MatchKey, codePoints: [UInt32])?
+
+    private static let cellMinimumWidth: CGFloat = 80
+    private static let cellHeight: CGFloat = 92
+    private static let glyphSize: CGFloat = 38
+
+    private struct MatchKey: Hashable {
+        let face: FontFace.ID
+        let block: GlyphBlock
+        let query: String
+        let isLoaded: Bool
+    }
+
+    private var key: MatchKey {
+        MatchKey(face: face.id, block: block, query: query.trimmingCharacters(in: .whitespaces),
+                 isLoaded: inventory != nil)
+    }
+
+    var body: some View {
+        let key = key
+        // Without a search the group's characters are at hand, so the first
+        // frame already shows them (Quick Look's zoom takes a picture of it).
+        let shown = key.query.isEmpty
+            ? inventory.map { (key: key, codePoints: $0.codePoints(in: block)) }
+            : matches
+        Group {
+            if inventory != nil, let shown, shown.key.face == key.face, shown.key.block == key.block {
+                // While a new search runs, the last one for this face and
+                // group stays up rather than blanking.
+                if !shown.codePoints.isEmpty {
+                    grid(shown.codePoints)
+                } else if key.query.isEmpty {
+                    ContentUnavailableView(String(localized: "No characters"), systemImage: "character")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView.search(text: key.query)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                DelayedProgress()
+            }
+        }
+        .task(id: key) {
+            guard let inventory, !key.query.isEmpty else { return }
+            // Matching Unicode names across a CJK font takes a moment, so it
+            // runs off the main actor and is dropped when the query changes.
+            let block = block, query = key.query
+            let found = await Task.detached(priority: .userInitiated) {
+                inventory.codePoints(in: block, matching: query)
+            }.value
+            guard !Task.isCancelled else { return }
+            matches = (key, found)
+        }
+    }
+
+    private func grid(_ codePoints: [UInt32]) -> some View {
+        let font = FontResolver.shared.previewFont(
+            postScriptName: face.postScriptName,
+            fileURL: face.fileURL,
+            size: Self.glyphSize
+        )
+        // The columns come from the width in the same layout pass, not from
+        // a width stored after it, so the first frame is already laid out.
+        return GeometryReader { proxy in
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                LazyVGrid(columns: columns(for: proxy.size.width - 2 * Self.inset), spacing: 0) {
+                    ForEach(codePoints, id: \.self) { codePoint in
+                        GlyphCell(
+                            codePoint: codePoint,
+                            font: font,
+                            height: Self.cellHeight,
+                            isSelected: codePoint == selection,
+                            selectedInk: settings.previewBackgroundColor ?? .white
+                        )
+                        .equatable()
+                        .onTapGesture { selection = codePoint }
+                        .contextMenu {
+                            if let scalar = Unicode.Scalar(codePoint) {
+                                Button(String(localized: "Copy Character")) { catalog.copyStrings([String(scalar)]) }
+                                Button(String(localized: "Copy Code Point")) {
+                                    catalog.copyStrings(["U+" + String(format: "%04X", codePoint)])
+                                }
+                            }
+                        }
+                    }
+                }
+                .overlay(alignment: .top) { GlyphRule(axis: .horizontal) }
+                .overlay(alignment: .leading) { GlyphRule(axis: .vertical) }
+            }
+            .padding(.horizontal, Self.inset)
+            .padding(.top, topInset)
+            .padding(.bottom, Self.inset)
+        }
+        // Starts each face and group from the top.
+        .id("\(face.id)/\(block.rawValue)/\(key.query)")
+        }
+    }
+
+    private static let inset: CGFloat = 28
+
+    /// Whole-point column widths keep every rule on a device pixel; adaptive
+    /// columns land on fractions and the hairlines blur away.
+    private func columns(for width: CGFloat) -> [GridItem] {
+        let available = max(width, Self.cellMinimumWidth)
+        let count = max(1, Int(available / Self.cellMinimumWidth))
+        let width = (available / CGFloat(count)).rounded(.down)
+        return Array(repeating: GridItem(.fixed(width), spacing: 0), count: count)
+    }
+}
+
+/// A spinner that shows only once a load has taken a moment, so a quick one
+/// does not flash it.
+private struct DelayedProgress: View {
+    @State private var shown = false
+
+    var body: some View {
+        ProgressView()
+            .opacity(shown ? 1 : 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task {
+                try? await Task.sleep(for: .milliseconds(400))
+                withAnimation(.easeOut(duration: 0.2)) { shown = true }
+            }
     }
 }
 
@@ -543,60 +448,5 @@ private struct GlyphSpecimen: View {
             }
         }
         .accessibilityLabel(Text(character))
-    }
-}
-
-/// Native toolbar segments retain the system's glass selection and tracking.
-/// Fit each segment to its label, leaving empty character groups out.
-private struct GlyphBlockTabs: NSViewRepresentable {
-    @Binding var selection: GlyphBlock
-    let counts: [GlyphBlock: Int]?
-
-    private var blocks: [GlyphBlock] {
-        guard let counts else { return GlyphBlock.allCases }
-        return GlyphBlock.allCases.filter { $0 == .all || (counts[$0] ?? 0) > 0 }
-    }
-
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl()
-        control.segmentStyle = .automatic
-        control.segmentDistribution = .fit
-        control.trackingMode = .selectOne
-        control.target = context.coordinator
-        control.action = #selector(Coordinator.select(_:))
-        control.setContentHuggingPriority(.required, for: .horizontal)
-        control.setContentCompressionResistancePriority(.required, for: .horizontal)
-        control.setAccessibilityLabel(String(localized: "Unicode Group"))
-        return control
-    }
-
-    func updateNSView(_ control: NSSegmentedControl, context: Context) {
-        context.coordinator.parent = self
-        let blocks = blocks
-        control.segmentCount = blocks.count
-        for (index, block) in blocks.enumerated() {
-            control.setLabel(block.title, forSegment: index)
-            control.setWidth(0, forSegment: index)
-        }
-        control.selectedSegment = blocks.firstIndex(of: selection) ?? 0
-        control.invalidateIntrinsicContentSize()
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
-        nsView.intrinsicContentSize
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
-
-    final class Coordinator: NSObject {
-        var parent: GlyphBlockTabs
-
-        init(parent: GlyphBlockTabs) { self.parent = parent }
-
-        @objc func select(_ sender: NSSegmentedControl) {
-            let blocks = parent.blocks
-            guard blocks.indices.contains(sender.selectedSegment) else { return }
-            parent.selection = blocks[sender.selectedSegment]
-        }
     }
 }

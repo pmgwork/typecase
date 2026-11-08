@@ -8,7 +8,15 @@ import SwiftUI
 @MainActor
 final class QuickLookController {
     static let cornerRadius: CGFloat = 16
-    private static let size = NSSize(width: 820, height: 640)
+    private static let size = NSSize(width: 980, height: 740)
+
+    /// The panel's size, kept within 90% of the screen's visible area so a
+    /// small display still shows all of it.
+    private static func size(on screen: NSScreen?) -> NSSize {
+        guard let visible = screen?.visibleFrame else { return size }
+        return NSSize(width: min(size.width, visible.width * 0.9),
+                      height: min(size.height, visible.height * 0.9))
+    }
 
     private var panel: QuickLookPanel?
     /// Hides the bar's buttons while the card travels, then pops them in.
@@ -18,6 +26,9 @@ final class QuickLookController {
     private weak var library: NSWindow?
     /// The panel's frame before it filled the screen.
     private var restoredFrame: NSRect?
+    /// The control the panel came out of, on screen, while the page still
+    /// shows what it opened; `nil` to grow from the selected row.
+    private var origin: NSRect?
     /// The zoom on screen now. Opening and closing again before it lands
     /// replaces it, starting the new zoom from where the card is.
     private var activePeek: ActivePeek?
@@ -41,15 +52,55 @@ final class QuickLookController {
         }
     }
 
-    func show(catalog: FontCatalog, viewState: LibraryViewState, settings: AppSettings) {
+    /// `glyphs` opens on the glyph page, as the inspector's Browse Glyphs
+    /// does; an open panel switches to it. `origin`, in the library window's
+    /// SwiftUI global space, is the control the panel grows out of and
+    /// returns to instead of the selected row.
+    func show(catalog: FontCatalog, viewState: LibraryViewState, settings: AppSettings,
+              glyphs: Bool = false, from origin: CGRect? = nil) {
         if let panel {
+            if glyphs && !chrome.showsGlyphs {
+                withAnimation(.easeOut(duration: 0.15)) { chrome.showsGlyphs = true }
+                settleKeyboard()
+            }
             panel.orderFront(nil)
             return
         }
         let library = NSApp.keyWindow
+        // The zoom grows out of a picture of the page; the glyph page is read
+        // first, so the picture is the grid rather than an empty page.
+        if glyphs, !isLoadingGlyphs,
+           let entries = Optional(viewState.selectedComparisonFaces(catalog: catalog)), entries.count == 1,
+           let face = entries[0].face ?? entries[0].family.previewFace,
+           chrome.glyphInventories[face.id] == nil {
+            isLoadingGlyphs = true
+            Task { [weak self] in
+                let inventory = await catalog.glyphInventory(for: face)
+                guard let self else { return }
+                self.isLoadingGlyphs = false
+                self.chrome.store(inventory, for: face.id)
+                self.chrome.tabInventory = inventory
+                self.present(catalog: catalog, viewState: viewState, settings: settings,
+                             glyphs: true, library: library, origin: origin)
+            }
+            return
+        }
+        present(catalog: catalog, viewState: viewState, settings: settings,
+                glyphs: glyphs, library: library, origin: origin)
+    }
+
+    /// A glyph page being read before the panel opens on it.
+    private var isLoadingGlyphs = false
+
+    private func present(catalog: FontCatalog, viewState: LibraryViewState, settings: AppSettings,
+                         glyphs: Bool, library: NSWindow?, origin: CGRect?) {
+        guard panel == nil else { return }
+        chrome.showsGlyphs = glyphs
         self.library = library
+        self.origin = origin.flatMap { Self.screenRect(of: $0, in: library) }
+        let size = Self.size(on: library?.screen ?? NSScreen.main)
         let panel = QuickLookPanel(
-            contentRect: NSRect(origin: .zero, size: Self.size),
+            contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -59,7 +110,11 @@ final class QuickLookController {
         let hosting = NSHostingView(rootView: QuickLookView(catalog: catalog, viewState: viewState, controller: self,
                                                             previewSize: settings.previewSize)
             .environment(settings)
-            .environment(chrome))
+            .environment(chrome)
+            // The panel rarely holds the keyboard (it is left with the list),
+            // but it sits in front and is what the user is looking at: its
+            // controls are drawn as a key window's, not dimmed.
+            .environment(\.controlActiveState, .key))
         hosting.wantsLayer = true
         hosting.layer?.cornerRadius = Self.cornerRadius
         hosting.layer?.cornerCurve = .continuous
@@ -67,7 +122,7 @@ final class QuickLookController {
         panel.contentView = hosting
         panel.minSize = NSSize(width: 420, height: 320)
         if let frame = library?.frame {
-            panel.setFrameOrigin(NSPoint(x: frame.midX - Self.size.width / 2, y: frame.midY - Self.size.height / 2))
+            panel.setFrameOrigin(NSPoint(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2))
         } else {
             panel.center()
         }
@@ -80,21 +135,24 @@ final class QuickLookController {
         chrome.controlsShown = false
         panel.orderFront(nil)
         let target = panel.frame
-        let source = Self.cardSource(in: library, for: target)
-        if reverse(to: target, source: source, appearing: true, completion: { [chrome] in
+        let source = cardSource(for: target)
+        if reverse(to: target, source: source, appearing: true, completion: { [chrome, self] in
             panel.alphaValue = 1
             chrome.controlsShown = true
+            self.settleKeyboard()
         }) {
             return
         }
         guard let image = snapshot(of: panel) else {
             panel.alphaValue = 1
             chrome.controlsShown = true
+            self.settleKeyboard()
             return
         }
-        peek(image, frame: target, source: source, appearing: true) { [chrome] in
+        peek(image, frame: target, source: source, appearing: true) { [chrome, self] in
             panel.alphaValue = 1
             chrome.controlsShown = true
+            self.settleKeyboard()
         }
     }
 
@@ -103,8 +161,9 @@ final class QuickLookController {
         self.panel = nil
         let frame = panel.frame
         // The selection may have moved while the panel was open; it returns
-        // to the row selected now.
-        let source = Self.cardSource(in: library, for: frame)
+        // to the row selected now, or to the control it came out of.
+        let source = cardSource(for: frame)
+        origin = nil
         if reverse(to: frame, source: source, appearing: false, completion: {}) {
             panel.orderOut(nil)
             return
@@ -137,11 +196,26 @@ final class QuickLookController {
     /// Where the card starts and ends: the panel's shape, as tall as the
     /// selected row and centred on it. A card as wide as the row would only
     /// stretch vertically; this one grows both ways, as a peek from a link.
-    private static func cardSource(in window: NSWindow?, for frame: NSRect) -> NSRect {
-        guard let row = selectedRowFrame(in: window) else { return scaled(frame, by: 0.3) }
+    private func cardSource(for frame: NSRect) -> NSRect {
+        guard let row = origin ?? Self.selectedRowFrame(in: library) else { return Self.scaled(frame, by: 0.3) }
         let height = min(row.height * PeekTuning.current.sourceScale, frame.height)
         let width = min(height * frame.width / frame.height, frame.width)
         return NSRect(x: row.midX - width / 2, y: row.midY - height / 2, width: width, height: height)
+    }
+
+    /// A rect in a window's SwiftUI global space, on screen.
+    private static func screenRect(of rect: CGRect, in window: NSWindow?) -> NSRect? {
+        guard let window, let content = window.contentView, !rect.isEmpty else { return nil }
+        // A hosting view is flipped, as SwiftUI's space is; a plain one is not.
+        let local = content.isFlipped
+            ? rect
+            : NSRect(x: rect.minX, y: content.bounds.height - rect.maxY, width: rect.width, height: rect.height)
+        return window.convertToScreen(content.convert(local, to: nil))
+    }
+
+    /// The selection moved: the panel now returns to the selected row.
+    func forgetOrigin() {
+        origin = nil
     }
 
     /// The first selected row of the library's font list, on screen, or
@@ -262,6 +336,22 @@ final class QuickLookController {
     /// so Space and the arrow keys reach the list again.
     func returnKeyboard() {
         library?.makeKey()
+    }
+
+    /// A text field put on screen takes the keyboard by itself, which would
+    /// make the panel key and keep Space and the arrow keys from the list.
+    /// The bar's fields appear once the panel lands and when the page
+    /// switches; each time, the field gives the keyboard back. Typing still
+    /// starts with a click in the field.
+    func settleKeyboard() {
+        // After SwiftUI has put the field in and it has taken the keyboard.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, let panel = self.panel else { return }
+            if panel.firstResponder is NSText || panel.firstResponder is NSTextField {
+                panel.makeFirstResponder(nil)
+            }
+            if panel.isKeyWindow { self.returnKeyboard() }
+        }
     }
 }
 
@@ -388,6 +478,25 @@ struct PeekMotion {
 @Observable
 final class QuickLookChrome {
     var controlsShown = true
+    /// The single page shows the face's glyphs instead of its specimen. It
+    /// stays while the selection moves, so the arrow keys page through the
+    /// glyphs of each font; each opening starts from the page asked for.
+    var showsGlyphs = false
+    /// Characters of the faces the glyph page has shown, by face, so going
+    /// back to a face or to its glyphs does not read the font again. Reading
+    /// a font's character map walks every code point, long enough that the
+    /// page would blank and spin each time. Kept across openings.
+    var glyphInventories: [FontFace.ID: GlyphInventory] = [:]
+    /// The last face's characters, which keep the group filter's choices in
+    /// place while the next face's load.
+    var tabInventory: GlyphInventory?
+
+    func store(_ inventory: GlyphInventory, for face: FontFace.ID) {
+        // A few dozen faces at most; the oldest are not tracked, so the whole
+        // set is dropped once it grows past that.
+        if glyphInventories.count >= 24 { glyphInventories = [:] }
+        glyphInventories[face] = inventory
+    }
 }
 
 /// A picture of the panel travelling between the selected row and the
@@ -627,11 +736,18 @@ private struct QuickLookView: View {
     /// The same choice for each family row of a comparison, by row.
     @State private var chosenComparisonFaceIDs: [String: FontFace.ID] = [:]
     /// The panel's own sample text and comparison size: they start from the
-    /// library's but never write back, as in the comparison sheet. The single
+    /// library's but never write back. The single
     /// page keeps its fixed sizes.
     @State private var sampleText: String
     @State private var comparisonSize: Double
     @FocusState private var sampleTextFocused: Bool
+    /// The glyph page's group tab, kept across fonts like `showsGlyphs`.
+    @State private var glyphBlock: GlyphBlock = .all
+    /// The glyph page's search, kept across fonts like the group.
+    @State private var glyphQuery = ""
+    @FocusState private var glyphQueryFocused: Bool
+    /// The glyph shown in the detail column beside the grid.
+    @State private var glyphSelection: UInt32?
 
     init(catalog: FontCatalog, viewState: LibraryViewState, controller: QuickLookController, previewSize: Double) {
         self.catalog = catalog
@@ -655,18 +771,27 @@ private struct QuickLookView: View {
             if entries.count > 1 {
                 comparison(entries)
             } else if let family, let face {
-                ScrollView {
-                    SpecimenPage(
-                        face: face,
-                        text: settings.effectivePreviewText(for: family, entered: sampleText),
-                        variations: settings.variationValues(for: face),
-                        textColor: textColor
-                    )
-                    // Clears the bar above.
-                    .padding(.top, Self.barHeight)
-                    // The specimen scrolls under the bar and blurs more the
-                    // nearer it gets to the top edge, so the bar stays legible.
-                    .progressiveTopBlur(from: .scrollView, height: Self.blurHeight)
+                Group {
+                    if chrome.showsGlyphs {
+                        // Each cell blurs itself under the bar.
+                        glyphPage(face: face)
+                            .transition(.opacity)
+                    } else {
+                        ScrollView {
+                            SpecimenPage(
+                                face: face,
+                                text: settings.effectivePreviewText(for: family, entered: sampleText),
+                                variations: settings.variationValues(for: face),
+                                textColor: textColor
+                            )
+                            // Clears the bar above.
+                            .padding(.top, Self.barHeight)
+                            // The specimen scrolls under the bar and blurs more the
+                            // nearer it gets to the top edge, so the bar stays legible.
+                            .progressiveTopBlur(from: .scrollView, height: Self.blurHeight)
+                        }
+                        .transition(.opacity)
+                    }
                 }
                 // The system's edge effect draws a visible step; the blur
                 // above replaces it.
@@ -687,6 +812,20 @@ private struct QuickLookView: View {
                 .overlay(alignment: .top) {
                     bar(family: family, face: face, choosesStyle: selected?.face == nil)
                 }
+                .task(id: chrome.showsGlyphs ? face.id : nil) {
+                    guard chrome.showsGlyphs else { return }
+                    let loaded: GlyphInventory
+                    if let known = chrome.glyphInventories[face.id] {
+                        loaded = known
+                    } else {
+                        loaded = await catalog.glyphInventory(for: face)
+                        guard !Task.isCancelled else { return }
+                        chrome.store(loaded, for: face.id)
+                    }
+                    chrome.tabInventory = loaded
+                    // A face without this group's characters has no tab for it.
+                    if loaded.codePoints(in: glyphBlock).isEmpty { glyphBlock = .all }
+                }
             } else {
                 ContentUnavailableView(String(localized: "No Font Selected"), systemImage: "textformat")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -699,9 +838,11 @@ private struct QuickLookView: View {
         .background(canvasColor)
         .specimenColorScheme(for: settings.previewBackgroundColor)
         // The field's text and the slider take the specimen's ink, as in the
-        // comparison sheet, instead of white and the system accent.
+        // library window, instead of white and the system accent.
         .specimenInk(for: settings.previewTextColor)
         .onChange(of: viewState.selection) {
+            controller.forgetOrigin()
+            glyphSelection = nil
             chosenFaceID = nil
             chosenComparisonFaceIDs = [:]
         }
@@ -710,7 +851,7 @@ private struct QuickLookView: View {
     // MARK: - Comparison
 
     /// Several selected rows: each one's text set large, one under another,
-    /// so they can be compared at a glance, as the comparison sheet does.
+    /// so they can be compared at a glance.
     private func comparison(_ entries: [(family: FontFamily, face: FontFace?)]) -> some View {
         let rows = entries.map { entry in
             let key = Self.comparisonKey(family: entry.family, face: entry.face)
@@ -719,7 +860,6 @@ private struct QuickLookView: View {
                 ?? entry.family.previewFace
             return (key: key, family: entry.family, face: face, choosesStyle: entry.face == nil)
         }
-        let urls = rows.compactMap { $0.face?.fileURL }
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.element.key) { index, row in
@@ -733,7 +873,7 @@ private struct QuickLookView: View {
                     }
                 }
             }
-            // The comparison sheet's insets, below the bar.
+            // Below the bar.
             .padding(.horizontal, 28)
             .padding(.top, Self.barHeight)
             .padding(.bottom, 12)
@@ -749,7 +889,7 @@ private struct QuickLookView: View {
             .allowsHitTesting(false)
         }
         .overlay(alignment: .top) {
-            comparisonBar(count: rows.count, urls: urls)
+            comparisonBar(count: rows.count)
         }
     }
 
@@ -757,8 +897,8 @@ private struct QuickLookView: View {
         face.map { StyleSelectionID.make(familyID: family.id, face: $0) } ?? family.id
     }
 
-    /// Laid out as a row of the comparison sheet: the name and style small
-    /// above the specimen, in the list's preview size.
+    /// One compared font: the name and style small above the specimen, in
+    /// the comparison's size.
     private func comparisonRow(key: String, family: FontFamily, face: FontFace, choosesStyle: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             // Centered: a Menu reports no text baseline.
@@ -815,9 +955,10 @@ private struct QuickLookView: View {
         .accessibilityLabel(String(localized: "Style"))
     }
 
-    /// The comparison's bar, with the number of fonts for a title and Show
-    /// in Finder selecting every file at once.
-    private func comparisonBar(count: Int, urls: [URL]) -> some View {
+    /// The comparison's bar, with the number of fonts for a title. It has no
+    /// Show in Finder: a comparison is for looking, and the files are a
+    /// single font's concern.
+    private func comparisonBar(count: Int) -> some View {
         HStack(spacing: 10) {
             barButton(String(localized: "Close"), systemImage: "xmark", order: 0) {
                 controller.close()
@@ -843,11 +984,6 @@ private struct QuickLookView: View {
 
             specimenControls(size: $comparisonSize)
 
-            if !urls.isEmpty {
-                barButton(String(localized: "Show in Finder"), systemImage: "folder", order: 4) {
-                    NSWorkspace.shared.activateFileViewerSelecting(urls)
-                }
-            }
         }
         .padding(.horizontal, 14)
         .padding(.top, 12)
@@ -872,32 +1008,149 @@ private struct QuickLookView: View {
     /// The sample text, and for a comparison the size, as in the comparison
     /// sheet's header. Return or Escape in the field hands the keyboard back
     /// to the list.
-    private func specimenControls(size: Binding<Double>? = nil) -> some View {
+    private func specimenControls(size: Binding<Double>) -> some View {
         HStack(spacing: 10) {
-            TextField(String(localized: "Sample text"), text: $sampleText,
-                      prompt: Text(String(localized: "Sample text")).foregroundStyle(.tertiary))
-                .textFieldStyle(.plain)
-                .font(.system(size: 13))
-                .focused($sampleTextFocused)
-                .onSubmit { finishEditing() }
-                .onExitCommand { finishEditing() }
-                .padding(.horizontal, 14)
-                .frame(minWidth: 100, idealWidth: 260, maxWidth: 320)
-                .frame(height: Self.controlSize)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .popIn(chrome.controlsShown, order: 2, from: 0.9)
+            fieldCapsule { sampleTextContent }
+                .popInField(chrome.controlsShown, order: 2)
+            PreviewSizeControl(size: size)
+                .popInField(chrome.controlsShown, order: 3)
+        }
+    }
 
-            if let size {
-                PreviewSizeControl(size: size)
-                    .popIn(chrome.controlsShown, order: 3, from: 0.9)
+    /// The single page's field: the sample text over the specimen, the
+    /// search over the glyphs. One capsule in one place for both, so the
+    /// bar keeps its layout and only the contents cross-fade.
+    private var pageField: some View {
+        fieldCapsule {
+            ZStack {
+                if chrome.showsGlyphs {
+                    glyphSearchContent
+                        .transition(.opacity)
+                } else {
+                    sampleTextContent
+                        .transition(.opacity)
+                }
+            }
+        }
+        .popInField(chrome.controlsShown, order: 2)
+    }
+
+    private func fieldCapsule(@ViewBuilder content: () -> some View) -> some View {
+        content()
+            .padding(.horizontal, 14)
+            .frame(minWidth: 160, idealWidth: 300, maxWidth: 360)
+            .frame(height: Self.controlSize)
+            .glassEffect(.regular.interactive(), in: .capsule)
+    }
+
+    private var sampleTextContent: some View {
+        TextField(String(localized: "Sample text"), text: $sampleText,
+                  prompt: Text(String(localized: "Sample text")).foregroundStyle(.tertiary))
+            .textFieldStyle(.plain)
+            .font(.system(size: 13))
+            .focused($sampleTextFocused)
+            .onSubmit { finishEditing() }
+            .onExitCommand { finishEditing() }
+    }
+
+    /// The bar's buttons and fields: 36 pt, the height of the library
+    /// toolbar's controls.
+    static let controlSize: CGFloat = 36
+
+    /// The glyph page: the grid and, beside it at half its width, the
+    /// selected glyph's detail. The bar floats over
+    /// both, so the detail starts below it.
+    private func glyphPage(face: FontFace) -> some View {
+        GeometryReader { proxy in
+            HStack(spacing: 0) {
+                // Each cell blurs itself under the bar.
+                GlyphGrid(catalog: catalog, face: face, inventory: chrome.glyphInventories[face.id],
+                          block: glyphBlock, query: glyphQuery, selection: $glyphSelection,
+                          topInset: Self.barHeight)
+                    .frame(width: (proxy.size.width * 2 / 3).rounded())
+                Rectangle()
+                    .fill(textColor.opacity(0.12))
+                    .frame(width: 1)
+                GlyphDetail(catalog: catalog, face: face, selection: glyphSelection)
+                    .padding(.top, Self.barHeight - 16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(settings.previewBackgroundColor == nil ? Color(nsColor: .controlBackgroundColor) : .clear)
+                    .specimenChrome(for: settings.previewBackgroundColor)
             }
         }
     }
 
-    /// The bar's buttons and fields, as tall as the comparison sheet's.
-    static let controlSize: CGFloat = 36
+    /// The glyph page's search: a character, U+ and
+    /// a code point, or part of a Unicode name, with the group filter at its
+    /// end. Escape clears it first, then hands the keyboard back to the list.
+    private var glyphSearchContent: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(textColor.opacity(0.5))
+            TextField(String(localized: "Search"), text: $glyphQuery,
+                      prompt: Text(String(localized: "Character, U+, or name")).foregroundStyle(.tertiary))
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .focused($glyphQueryFocused)
+                .onSubmit { finishEditing() }
+                .onExitCommand {
+                    if glyphQuery.isEmpty { finishEditing() } else { glyphQuery = "" }
+                }
+            if !glyphQuery.isEmpty {
+                Button {
+                    glyphQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(textColor.opacity(0.45))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: "Clear Search"))
+                .help(String(localized: "Clear Search"))
+            }
+            glyphFilterMenu
+        }
+        // The filter sits closer to the capsule's end than the text does.
+        .padding(.trailing, -6)
+    }
+
+    /// The glyph page's character group, as the library toolbar's filter
+    /// symbol at the search's end: tabs would take more room than the bar
+    /// has. The symbol fills while a group narrows the page.
+    /// Groups the face has nothing in are left out.
+    private var glyphFilterMenu: some View {
+        let blocks = chrome.tabInventory.map { inventory in
+            GlyphBlock.allCases.filter { $0 == .all || !inventory.codePoints(in: $0).isEmpty }
+        } ?? GlyphBlock.allCases
+        let filtered = glyphBlock != .all
+        return Menu {
+            Picker(String(localized: "Unicode Group"), selection: $glyphBlock) {
+                ForEach(blocks) { block in
+                    Text(block.title).tag(block)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            Image(systemName: filtered
+                  ? "line.3.horizontal.decrease.circle.fill"
+                  : "line.3.horizontal.decrease.circle")
+                .font(.system(size: 15))
+                .foregroundStyle(textColor.opacity(filtered ? 0.9 : 0.6))
+                .frame(width: 24, height: 24)
+                .contentShape(.circle)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(filtered ? glyphBlock.title : String(localized: "Unicode Group"))
+        .accessibilityLabel(String(localized: "Unicode Group"))
+    }
 
     private func finishEditing() {
+        glyphQueryFocused = false
         sampleTextFocused = false
         controller.returnKeyboard()
     }
@@ -938,7 +1191,15 @@ private struct QuickLookView: View {
             Spacer(minLength: 8)
 
             if face != nil {
-                specimenControls()
+                pageField
+                barButton(
+                    chrome.showsGlyphs ? String(localized: "Show Specimen") : String(localized: "Browse Glyphs"),
+                    systemImage: chrome.showsGlyphs ? "textformat" : "square.grid.3x3",
+                    order: 3
+                ) {
+                    withAnimation(.easeOut(duration: 0.15)) { chrome.showsGlyphs.toggle() }
+                    controller.settleKeyboard()
+                }
             }
 
             if let url = face?.fileURL {
@@ -985,6 +1246,9 @@ private struct QuickLookView: View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 13, weight: .medium))
+                // A button whose symbol changes (fill screen, glyphs) swaps
+                // it with the system's replace effect.
+                .contentTransition(.symbolEffect(.replace))
                 .frame(width: Self.controlSize, height: Self.controlSize)
                 .contentShape(.circle)
         }
@@ -1008,6 +1272,24 @@ private extension View {
                 shown ? .spring(duration: 0.32, bounce: 0.3).delay(Double(order) * 0.05) : nil,
                 value: shown
             )
+    }
+
+    /// The same entrance for a control holding an AppKit text field. The
+    /// zoom's picture is drawn with `cacheDisplay`, which paints the field's
+    /// text even while SwiftUI fades it out, so the text would travel alone
+    /// without its capsule. The control is left out until the panel lands
+    /// and then springs in from 90%, as a wide capsule shrunk further reads
+    /// as a different shape.
+    func popInField(_ shown: Bool, order: Int) -> some View {
+        ZStack {
+            if shown {
+                transition(.scale(scale: 0.9).combined(with: .opacity))
+            }
+        }
+        .animation(
+            shown ? .spring(duration: 0.32, bounce: 0.3).delay(Double(order) * 0.05) : nil,
+            value: shown
+        )
     }
 }
 

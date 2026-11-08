@@ -483,14 +483,6 @@ final class FontCatalog {
         return mixedPairs.first { $0.selectionID == id }
     }
 
-    /// The one Japanese and one Latin family a new pair can be built from, or
-    /// nil while the families do not supply both sides.
-    func mixedPairSources(in families: [FontFamily]) -> (japanese: FontFamily, latin: FontFamily)? {
-        guard let japanese = families.first(where: \.usesJapaneseScript),
-              let latin = families.first(where: { !$0.usesJapaneseScript }) else { return nil }
-        return (japanese, latin)
-    }
-
     /// The families that can fill one part of a specimen, in name order. The
     /// Japanese part lists the Japanese fonts; every part that draws letters,
     /// digits, or symbols can take any face. Families without a face cannot be

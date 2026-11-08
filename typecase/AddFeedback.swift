@@ -212,6 +212,42 @@ private struct AddFeedbackEventView: View {
         CGPoint(x: event.row.minX + 20, y: event.row.midY)
     }
 
+    /// How far the swing round dips below the lower of the font's row and
+    /// the sidebar row, the same wherever the two are.
+    private static let dip: CGFloat = 100
+
+    /// The chip hangs from its leading edge; it starts centred on the
+    /// takeoff point.
+    private var start: CGPoint {
+        CGPoint(x: event.start.x - chipWidth / 2, y: event.start.y)
+    }
+
+    private var control1: CGPoint {
+        CGPoint(x: start.x - 30, y: start.y + 70)
+    }
+
+    /// Below the sidebar row, as deep as it takes for the curve's lowest
+    /// point to sit `dip` below the lower row. A fixed offset here would dip
+    /// more or less depending on where the rows are.
+    private var control2: CGPoint {
+        let start = start, control1 = control1, landing = landing
+        let bottom = max(start.y, landing.y) + Self.dip
+        func lowest(_ y2: CGFloat) -> CGFloat {
+            (0...64).reduce(-CGFloat.infinity) { deepest, step in
+                let t = CGFloat(step) / 64, u = 1 - t
+                let y = u * u * u * start.y + 3 * u * u * t * control1.y + 3 * u * t * t * y2 + t * t * t * landing.y
+                return max(deepest, y)
+            }
+        }
+        // The curve's lowest point moves down as the control point does.
+        var low = landing.y, high = landing.y + 2000
+        for _ in 0..<30 {
+            let mid = (low + high) / 2
+            if lowest(mid) < bottom { low = mid } else { high = mid }
+        }
+        return CGPoint(x: landing.x - 30, y: (low + high) / 2)
+    }
+
     var body: some View {
         ZStack(alignment: .topLeading) {
             panel
@@ -226,13 +262,11 @@ private struct AddFeedbackEventView: View {
                 .onGeometryChange(for: CGFloat.self, of: \.size.width) { chipWidth = $0 }
                 .modifier(ArcFlight(
                     time: chipArrived ? 1 : 0,
-                    // The chip hangs from its leading edge; it starts centred
-                    // on the takeoff point.
-                    start: CGPoint(x: event.start.x - chipWidth / 2, y: event.start.y),
+                    start: start,
                     // Drop a little below the row and toward the sidebar,
                     // swing round, then rise into the row from below.
-                    control1: CGPoint(x: event.start.x - chipWidth / 2 - 30, y: event.start.y + 70),
-                    control2: CGPoint(x: landing.x - 30, y: max(landing.y + 140, event.start.y + 40)),
+                    control1: control1,
+                    control2: control2,
                     end: landing
                 ))
         }

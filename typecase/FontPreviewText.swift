@@ -13,7 +13,7 @@ struct FontPreviewText: View {
     /// colors, so selection emphasis and appearance changes stay native.
     var backgroundColor: Color? = nil
     var textColor: Color? = nil
-    /// Lists keep every row the height of `lines` lines; the comparison sheet
+    /// Lists keep every row the height of `lines` lines; Quick Look's comparison
     /// lets a short specimen take one line and a long one wrap up to `lines`.
     var fixedHeight = true
     /// Stretches the specimen (and its color block) across the available width.

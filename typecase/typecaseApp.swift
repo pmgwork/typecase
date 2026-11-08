@@ -64,15 +64,6 @@ struct typecaseApp: App {
         .defaultPosition(.center)
         .windowResizability(.contentMinSize)
 
-        WindowGroup(String(localized: "Glyphs"), id: GlyphWindow.id, for: FontFamily.ID.self) { $familyID in
-            GlyphBrowserWindow(catalog: catalog, familyID: familyID)
-                .specimenInk(for: settings.previewTextColor)
-                .environment(settings)
-        }
-        .defaultSize(width: 1040, height: 720)
-        .defaultPosition(.center)
-        .windowResizability(.contentMinSize)
-
         Settings {
             SettingsView()
                 .environment(settings)

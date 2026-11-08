@@ -103,6 +103,9 @@ struct MixedPairEditorView: View {
                 Button(String(localized: "Cancel")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .buttonStyle(.glass)
+                    // The window's ink tint would fill this glass as solidly
+                    // as Save's; only the confirming action is filled.
+                    .tint(nil)
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button(String(localized: "Save")) { save() }
@@ -621,45 +624,74 @@ private enum CharacterIcon: View {
     }
 }
 
-/// A number field with a list of preset values: the native combo box that
-/// Illustrator's Character panel uses. Typed values are clamped to `range`;
-/// the unit is shown after the number and ignored when reading it back.
-private struct PresetComboBox: NSViewRepresentable {
+/// A number field with a list of preset values, like the combo box in
+/// Illustrator's Character panel. Typed values are clamped to `range`; the
+/// unit is shown after the number and ignored when reading it back. Drawn in
+/// SwiftUI rather than as an `NSComboBox`, whose white bezel ignores the
+/// specimen palette: a wash of the ink like the pop-ups beside it, with the
+/// presets in a chevron menu at its end.
+private struct PresetComboBox: View {
     let title: String
     @Binding var value: Double
     let range: ClosedRange<Double>
     let presets: [Double]
     var unit: String? = nil
+    @Environment(AppSettings.self) private var settings
+    @State private var text = ""
+    @FocusState private var focused: Bool
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeNSView(context: Context) -> ComboContainer {
-        let container = ComboContainer()
-        let box = container.box
-        box.usesDataSource = false
-        box.completes = false
-        box.addItems(withObjectValues: presets.map(format))
-        box.numberOfVisibleItems = presets.count
-        box.delegate = context.coordinator
-        box.target = context.coordinator
-        box.action = #selector(Coordinator.commit(_:))
-        box.stringValue = format(value)
-        box.setAccessibilityLabel(title)
-        return container
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ComboContainer, context: Context) -> CGSize? {
-        CGSize(width: proposal.width ?? 100, height: TypographyPopUp.height)
-    }
-
-    func updateNSView(_ container: ComboContainer, context: Context) {
-        context.coordinator.parent = self
-        // Leave the text alone while it is being typed.
-        if container.box.currentEditor() == nil, container.box.stringValue != format(value) {
-            container.box.stringValue = format(value)
+    var body: some View {
+        let ink = settings.previewTextColor ?? .primary
+        HStack(spacing: 4) {
+            TextField(title, text: $text)
+                .textFieldStyle(.plain)
+                .labelsHidden()
+                .focused($focused)
+                .onSubmit(commit)
+            Menu {
+                ForEach(presets, id: \.self) { preset in
+                    Button(format(preset)) {
+                        value = preset
+                        text = format(preset)
+                    }
+                }
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 22, height: 20)
+                    .contentShape(.rect)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel(String(localized: "Presets"))
         }
+        .padding(.leading, 9)
+        .padding(.trailing, 3)
+        .frame(height: 26)
+        .background(ink.opacity(0.08), in: .rect(cornerRadius: 7, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(ink.opacity(focused ? 0.5 : 0), lineWidth: 2)
+        }
+        .animation(.easeOut(duration: 0.12), value: focused)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+        .onAppear {
+            text = format(value)
+            // AppKit gives a new window's first text field the keyboard; the
+            // window should open without a focused, selected number.
+            DispatchQueue.main.async { focused = false }
+        }
+        // Leave the text alone while it is being typed.
+        .onChange(of: value) { if !focused { text = format(value) } }
+        .onChange(of: focused) { if !focused { commit() } }
+    }
+
+    private func commit() {
+        if let number = parse(text) { value = number }
+        text = format(value)
     }
 
     func format(_ number: Double) -> String {
@@ -671,63 +703,6 @@ private struct PresetComboBox: NSViewRepresentable {
         let digits = text.filter { $0.isNumber || $0 == "-" || $0 == "−" || $0 == "." }
             .replacingOccurrences(of: "−", with: "-")
         return Double(digits).map { min(max($0, range.lowerBound), range.upperBound) }
-    }
-
-    final class ComboContainer: NSView {
-        let box = NSComboBox()
-
-        init() {
-            super.init(frame: .zero)
-            box.translatesAutoresizingMaskIntoConstraints = false
-            box.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            addSubview(box)
-            NSLayoutConstraint.activate([
-                box.leadingAnchor.constraint(equalTo: leadingAnchor),
-                box.trailingAnchor.constraint(equalTo: trailingAnchor),
-                box.centerYAnchor.constraint(equalTo: centerYAnchor),
-            ])
-        }
-
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        /// AppKit makes the first text field of a new window its first
-        /// responder; hand that back so the window opens without a focused,
-        /// selected number.
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let window = self.window, self.box.currentEditor() != nil else { return }
-                window.makeFirstResponder(nil)
-            }
-        }
-    }
-
-    final class Coordinator: NSObject, NSComboBoxDelegate {
-        var parent: PresetComboBox
-
-        init(parent: PresetComboBox) {
-            self.parent = parent
-        }
-
-        @objc func commit(_ box: NSComboBox) {
-            if let number = parent.parse(box.stringValue) {
-                parent.value = number
-            }
-            box.stringValue = parent.format(parent.value)
-        }
-
-        func comboBoxSelectionDidChange(_ notification: Notification) {
-            guard let box = notification.object as? NSComboBox,
-                  parent.presets.indices.contains(box.indexOfSelectedItem) else { return }
-            parent.value = parent.presets[box.indexOfSelectedItem]
-        }
-
-        func controlTextDidEndEditing(_ notification: Notification) {
-            guard let box = notification.object as? NSComboBox else { return }
-            commit(box)
-        }
     }
 }
 

@@ -8,7 +8,6 @@ struct ContentView: View {
     @State private var viewState = LibraryViewState()
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var inspectorVisible = true
-    @State private var comparisonVisible = false
     @State private var window: NSWindow?
     @State private var searchFocused = false
     @State private var isFullScreen = false
@@ -45,7 +44,7 @@ struct ContentView: View {
             // the leading edge, clipping the disclosure arrows.
             FontLibraryView(catalog: catalog, viewState: viewState)
                 .inspector(isPresented: $inspectorVisible) {
-                    FontInspector(catalog: catalog, viewState: viewState, comparisonVisible: $comparisonVisible)
+                    FontInspector(catalog: catalog, viewState: viewState)
                         .specimenChrome(for: settings.previewBackgroundColor)
                         .inspectorColumnWidth(min: 280, ideal: 320, max: 400)
                 }
@@ -162,13 +161,6 @@ struct ContentView: View {
                     .padding(.leading, 4)
             }
             .sharedBackgroundVisibility(.hidden)
-        }
-        .sheet(isPresented: $comparisonVisible) {
-            ComparisonView(
-                previewText: viewState.previewText,
-                previewSize: settings.previewSize,
-                entries: viewState.selectedComparisonFaces(catalog: catalog)
-            )
         }
         .onReceive(NotificationCenter.default.publisher(for: .addFontFolder)) { _ in
             // The File menu command is not tied to a window; only the frontmost
@@ -1324,6 +1316,11 @@ private struct FontLibraryView: View {
                     guard quickLook.isVisible else { return .ignored }
                     quickLook.close()
                     return .handled
+                }
+                .onChange(of: viewState.quickLookRequest) { _, request in
+                    guard let request else { return }
+                    quickLook.show(catalog: catalog, viewState: viewState, settings: settings,
+                                   glyphs: request.glyphs, from: request.origin)
                 }
                 .simultaneousGesture(TapGesture().onEnded {
                     // A click into a field in a row, such as an axis value,
@@ -3168,11 +3165,11 @@ private struct FontInspector: View {
     @Bindable var catalog: FontCatalog
     @Bindable var viewState: LibraryViewState
     @Environment(AppSettings.self) private var settings
-    @Binding var comparisonVisible: Bool
     @State private var missingCharacters: [String] = []
     @State private var variableAxes: VariableAxesState?
     @State private var metadata: FontNameTable.Metadata?
-    @Environment(\.openWindow) private var openWindow
+    @State private var browseGlyphsFrame: CGRect = .zero
+    @State private var compareFrame: CGRect = .zero
 
     /// The size of the inspector's specimen; also the point size the variable
     /// axis values are read at, so the sliders match what the specimen shows.
@@ -3254,9 +3251,13 @@ private struct FontInspector: View {
                                 .textSelection(.enabled)
                             Spacer(minLength: 12)
                             Button(String(localized: "Browse Glyphs")) {
-                                openWindow(id: GlyphWindow.id, value: family.id)
+                                viewState.quickLookRequest = QuickLookRequest(glyphs: true, origin: browseGlyphsFrame)
                             }
                             .controlSize(.small)
+                            // Quick Look grows out of the button.
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                                browseGlyphsFrame = $0
+                            }
                             .disabled(family.previewFace == nil)
                             .help(String(localized: "Show every character this font can display"))
                         }
@@ -3315,12 +3316,11 @@ private struct FontInspector: View {
             } description: {
                 Text(String(localized: "Compare them side by side, or select a single font to edit its details."))
             } actions: {
-                if let sources = catalog.mixedPairSources(in: viewState.selectedFamilies(catalog: catalog)) {
-                    Button(String(localized: "Create Mixed Pair")) {
-                        viewState.createMixedPair(sources.japanese, sources.latin, catalog: catalog)
-                    }
+                Button(String(localized: "Compare")) {
+                    viewState.quickLookRequest = QuickLookRequest(origin: compareFrame)
                 }
-                Button(String(localized: "Compare")) { comparisonVisible = true }
+                // Quick Look's comparison grows out of the button.
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { compareFrame = $0 }
             }
         } else {
             ContentUnavailableView(String(localized: "Select a font"), systemImage: "textformat")
@@ -3587,362 +3587,8 @@ private struct DuplicateFilesSection: View {
     }
 }
 
-private struct ComparisonView: View {
-    @Environment(AppSettings.self) private var settings
-    @State private var items: [ComparisonItem]
-    /// The comparison's own sample text and size: they start from the
-    /// library's but never write back, so trying them here leaves the list as is.
-    @State private var previewText: String
-    @State private var previewSize: Double
-    @State private var addingFont = false
-    @Environment(\.dismiss) private var dismiss
-
-    init(previewText: String, previewSize: Double, entries: [(family: FontFamily, face: FontFace?)]) {
-        _previewText = State(initialValue: previewText)
-        _previewSize = State(initialValue: previewSize)
-        _items = State(initialValue: entries.map { ComparisonItem(family: $0.family, face: $0.face) })
-    }
-
-    /// The sheet is the specimen page itself: the chosen background fills it
-    /// and the glass header floats above the scrolling specimens.
-    private var pageColor: Color {
-        settings.previewBackgroundColor ?? Color(nsColor: .windowBackgroundColor)
-    }
-
-    private var inkColor: Color {
-        settings.previewTextColor ?? .primary
-    }
-
-    var body: some View {
-        Group {
-            if items.isEmpty {
-                ContentUnavailableView(String(localized: "Nothing to compare"), systemImage: "rectangle.split.2x1")
-                    .foregroundStyle(inkColor)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            if index > 0 {
-                                Rectangle()
-                                    .fill(inkColor.opacity(0.12))
-                                    .frame(height: 1)
-                            }
-                            ComparisonRow(
-                                item: item,
-                                previewText: previewText,
-                                previewSize: previewSize,
-                                inkColor: inkColor,
-                                onSelectFace: { face in select(face, for: item) },
-                                onRemove: { remove(item) }
-                            )
-                        }
-                    }
-                    .padding(.horizontal, 28)
-                    .padding(.bottom, 12)
-                }
-                .scrollEdgeEffectStyle(.soft, for: .top)
-            }
-        }
-        .safeAreaInset(edge: .top, spacing: 0) { header }
-        .specimenColorScheme(for: settings.previewBackgroundColor)
-        .background(pageColor)
-        .frame(minWidth: 780, idealWidth: 880, minHeight: 480, idealHeight: 640)
-    }
-
-    /// One floating row of glass controls in two groups: the specimen
-    /// settings (sample text and size) and the actions (+ and Done).
-    private var header: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                TextField(String(localized: "Sample text"), text: $previewText,
-                          prompt: Text(String(localized: "Sample text")).foregroundStyle(.tertiary))
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-
-                PreviewSizeControl(size: $previewSize)
-
-                // The actions sit apart from the specimen settings.
-                Spacer().frame(width: 6)
-
-                Button {
-                    addingFont.toggle()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 36, height: 36)
-                        .contentShape(.circle)
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .help(String(localized: "Add Font to Comparison"))
-                .accessibilityLabel(String(localized: "Add Font to Comparison"))
-                .popover(isPresented: $addingFont, arrowEdge: .bottom) {
-                    ComparisonFontPicker(excluded: Set(items.map(\.family.id))) { family in
-                        add(family)
-                    }
-                }
-
-                Button(String(localized: "Done")) { dismiss() }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.glassProminent)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.extraLarge)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 16)
-        .padding(.bottom, 8)
-    }
-
-    private func remove(_ item: ComparisonItem) {
-        withAnimation(.easeOut(duration: 0.2)) {
-            items.removeAll { $0.id == item.id }
-        }
-    }
-
-    private func add(_ family: FontFamily) {
-        guard !items.contains(where: { $0.family.id == family.id }) else { return }
-        withAnimation(.easeOut(duration: 0.2)) {
-            items.append(ComparisonItem(family: family))
-        }
-    }
-
-    /// The weight is the sheet's own choice; the library keeps its preview style.
-    private func select(_ face: FontFace, for item: ComparisonItem) {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[index].faceID = face.id
-    }
-}
-
-/// One row of the comparison: a family and the face it is drawn in. The face
-/// starts as the selected style row, or the family's preview style when the
-/// family row itself was selected, and can be changed per row. A family can
-/// appear on several rows, one per selected style.
-private struct ComparisonItem: Identifiable {
-    let id = UUID()
-    let family: FontFamily
-    var faceID: FontFace.ID?
-
-    init(family: FontFamily, face: FontFace? = nil) {
-        self.family = family
-        faceID = (face ?? family.previewFace)?.id
-    }
-
-    var face: FontFace? {
-        family.faces.first { $0.id == faceID } ?? family.previewFace
-    }
-
-    /// Light to heavy, as in the library's expanded style rows.
-    var facesByWeight: [FontFace] {
-        family.faces.sorted {
-            $0.weight != $1.weight
-                ? $0.weight < $1.weight
-                : $0.styleName.localizedStandardCompare($1.styleName) == .orderedAscending
-        }
-    }
-}
-
-/// The comparison's “+” popover: a search field over the library's families,
-/// each drawn in its own preview face. Clicking a family, or Return for the
-/// highlighted one, adds it; the popover stays open so several can be added,
-/// and families already compared leave the list.
-private struct ComparisonFontPicker: View {
-    let excluded: Set<FontFamily.ID>
-    let onAdd: (FontFamily) -> Void
-    @Environment(FontCatalog.self) private var catalog
-    @State private var query = ""
-    @State private var highlighted: FontFamily.ID?
-    @FocusState private var searchFocused: Bool
-
-    private var matches: [FontFamily] {
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return catalog.families
-            .filter { !excluded.contains($0.id) && $0.previewFace != nil }
-            .filter { text.isEmpty || $0.name.localizedCaseInsensitiveContains(text) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-
-    var body: some View {
-        let matches = matches
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField(String(localized: "Search fonts"), text: $query)
-                    .textFieldStyle(.plain)
-                    .focused($searchFocused)
-                    .onKeyPress(.downArrow, phases: [.down, .repeat]) { _ in
-                        move(by: 1, in: matches)
-                        return .handled
-                    }
-                    .onKeyPress(.upArrow, phases: [.down, .repeat]) { _ in
-                        move(by: -1, in: matches)
-                        return .handled
-                    }
-                    .onSubmit {
-                        if let family = matches.first(where: { $0.id == highlighted }) ?? matches.first {
-                            onAdd(family)
-                        }
-                    }
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 34)
-
-            Divider()
-
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(matches) { family in
-                            row(family, isHighlighted: family.id == highlighted)
-                                .id(family.id)
-                                .onHover { if $0 { highlighted = family.id } }
-                                .onTapGesture { onAdd(family) }
-                        }
-                    }
-                    .padding(5)
-                }
-                .overlay {
-                    if matches.isEmpty {
-                        Text(String(localized: "No matches"))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .onChange(of: highlighted) { _, id in
-                    if let id { proxy.scrollTo(id) }
-                }
-            }
-            .frame(height: 320)
-        }
-        .frame(width: 320)
-        .defaultFocus($searchFocused, true)
-        .onChange(of: query) { highlighted = nil }
-    }
-
-    private func row(_ family: FontFamily, isHighlighted: Bool) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(family.name)
-                .font(FontResolver.shared.previewFont(
-                    postScriptName: family.previewFace?.postScriptName,
-                    fileURL: family.previewFace?.fileURL,
-                    size: 15,
-                    variations: nil
-                ))
-                .lineLimit(1)
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .foregroundStyle(isHighlighted ? Color.specimenHighlightLabel : Color.primary)
-        .background {
-            if isHighlighted {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.specimenHighlight)
-            }
-        }
-        .contentShape(.rect)
-    }
-
-    private func move(by step: Int, in matches: [FontFamily]) {
-        guard !matches.isEmpty else { return }
-        let current = matches.firstIndex { $0.id == highlighted } ?? (step > 0 ? -1 : matches.count)
-        highlighted = matches[min(max(current + step, 0), matches.count - 1)].id
-    }
-}
-
-/// One family in the comparison: its name and style above a specimen drawn
-/// straight on the sheet's page color.
-private struct ComparisonRow: View {
-    let item: ComparisonItem
-    let previewText: String
-    let previewSize: Double
-    let inkColor: Color
-    let onSelectFace: (FontFace) -> Void
-    let onRemove: () -> Void
-    @Environment(AppSettings.self) private var settings
-    @State private var hovering = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // Centered, not baseline-aligned: a Menu reports no text baseline,
-            // so baseline alignment drops the weight menu to its bottom edge.
-            // The name and style share one size, so centers keep baselines level.
-            HStack(alignment: .center, spacing: 2) {
-                Text(item.family.name)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(inkColor.opacity(0.75))
-                    .lineLimit(1)
-                weightMenu
-                Spacer(minLength: 8)
-                Button(action: onRemove) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .frame(width: 20, height: 20)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(inkColor.opacity(0.7))
-                .glassEffect(.regular.interactive(), in: .circle)
-                .opacity(hovering ? 1 : 0)
-                .help(String(localized: "Remove from comparison"))
-                .accessibilityLabel(String(localized: "Remove from comparison"))
-            }
-            FontPreviewText(
-                text: settings.effectivePreviewText(for: item.family, entered: previewText),
-                postScriptName: item.face?.postScriptName,
-                fileURL: item.face?.fileURL,
-                size: previewSize,
-                lines: 2,
-                variations: settings.variationValues(for: item.face),
-                textColor: inkColor,
-                fixedHeight: false,
-                fillsWidth: true
-            )
-        }
-        .padding(.vertical, 18)
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .transition(.opacity)
-    }
-
-    /// The style name doubles as the weight menu. It reads like the plain
-    /// style label of a single-style family (same tint and position), with a
-    /// small chevron and a faint capsule that appears on hover, so the row
-    /// header stays quiet next to the specimen.
-    @ViewBuilder
-    private var weightMenu: some View {
-        let style = item.face?.styleName ?? ""
-        if item.family.faces.count > 1 {
-            Menu {
-                ForEach(item.facesByWeight) { face in
-                    Toggle(isOn: Binding(
-                        get: { face.id == item.face?.id },
-                        set: { if $0 { onSelectFace(face) } }
-                    )) {
-                        Text(face.styleName)
-                    }
-                }
-            } label: {
-                ComparisonStyleLabel(style: style, inkColor: inkColor, showsChevron: true)
-            }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(String(localized: "Style"))
-            .accessibilityLabel(String(localized: "Style"))
-        } else if !style.isEmpty {
-            ComparisonStyleLabel(style: style, inkColor: inkColor, showsChevron: false)
-        }
-    }
-}
-
-/// A row's style name, shared by the weight menu and single-style families so
-/// both sit at the same inset and tint. Quick Look's comparison uses it too.
+/// A Quick Look comparison row's style name, shared by the style menu and
+/// single-style families so both sit at the same inset and tint.
 struct ComparisonStyleLabel: View {
     let style: String
     let inkColor: Color

@@ -33,6 +33,9 @@ nonisolated enum LibrarySortOrder: String, CaseIterable, Identifiable, Sendable 
 @Observable
 final class LibraryViewState {
     var selection: Set<FontFamily.ID> = []
+    /// Set by the inspector's Browse Glyphs and Compare: the font list opens
+    /// Quick Look on the selection, growing out of the button.
+    var quickLookRequest: QuickLookRequest?
     var searchText = ""
     var librarySelection: LibrarySelection = .section(.all) {
         didSet {
@@ -388,15 +391,6 @@ final class LibraryViewState {
         return [style.familyID]
     }
 
-    /// Saves a pair from two families — one Japanese and one Latin — and moves
-    /// the window to it so a new pair is immediately visible in the Mixed
-    /// Fonts section.
-    func createMixedPair(_ first: FontFamily, _ second: FontFamily, catalog: FontCatalog) {
-        guard let sources = catalog.mixedPairSources(in: [first, second]),
-              let pair = catalog.addMixedPair([.japanese: sources.japanese, .latin: sources.latin]) else { return }
-        librarySelection = .section(.mixed)
-        selection = [pair.selectionID]
-    }
 
 
 }
@@ -424,4 +418,15 @@ nonisolated enum StyleSelectionID {
     static func familyIDs(in selection: Set<String>) -> Set<FontFamily.ID> {
         Set(selection.map { parse($0)?.familyID ?? $0 })
     }
+}
+
+/// A request to open Quick Look from the inspector. A new value for each.
+struct QuickLookRequest: Equatable {
+    let id = UUID()
+    /// Opens on the glyph page rather than the specimen; a selection of
+    /// several fonts always opens on their comparison.
+    var glyphs = false
+    /// The button it came from, in its window's SwiftUI global space (from
+    /// the top left of the content view).
+    let origin: CGRect
 }
