@@ -32,7 +32,11 @@ nonisolated final class FolderMonitor: @unchecked Sendable {
     /// Drain the stream before releasing a monitor (also useful for tests).
     func stop() async {
         await withCheckedContinuation { continuation in
-            queue.async {
+            queue.async { [weak self] in
+                guard let self else {
+                    continuation.resume()
+                    return
+                }
                 self.stopStream()
                 self.pendingNotification?.cancel()
                 self.pendingNotification = nil
@@ -42,6 +46,11 @@ nonisolated final class FolderMonitor: @unchecked Sendable {
                 continuation.resume()
             }
         }
+    }
+
+    deinit {
+        pendingNotification?.cancel()
+        stopStream()
     }
 
     fileprivate func eventReceived(paths: [String], flags: [FSEventStreamEventFlags]) {

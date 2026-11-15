@@ -375,6 +375,11 @@ actor FontScanEngine {
         guard let family, let name else { return nil }
         let style = attribute(descriptor, key: kCTFontStyleNameAttribute) ?? fallbackStyle ?? "Regular"
         let font = CTFontCreateWithFontDescriptor(descriptor, 12, nil)
+        // `CTFontDescriptorCreateWithNameAndSize` yields a fallback descriptor
+        // when the font has been unregistered; reject Core Text substitution.
+        if fallbackURL == nil, (CTFontCopyPostScriptName(font) as String) != name {
+            return nil
+        }
         let manufacturer = CTFontCopyName(font, kCTFontManufacturerNameKey) as String? ?? "Unknown"
         let descriptorURL = CTFontDescriptorCopyAttribute(descriptor, kCTFontURLAttribute) as? URL
         let fontURL = CTFontCopyAttribute(font, kCTFontURLAttribute) as? URL

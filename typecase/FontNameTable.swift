@@ -49,8 +49,7 @@ nonisolated enum FontNameTable {
     }
 
     struct FamilyNames {
-        var family: String?
-        var typographicFamily: String?
+        var allNames: Set<String> = []
         var localizedFamilies: [FontLanguage: String] = [:]
         var localizedTypographicFamilies: [FontLanguage: String] = [:]
     }
@@ -63,8 +62,8 @@ nonisolated enum FontNameTable {
         var designLanguages: Set<FontLanguage> = []
     }
 
-    /// Maps lowercased English family names to the localized family names and
-    /// design languages found in the file's `name` and `meta` tables.
+    /// Maps lowercased family names (in any recorded language) to the localized
+    /// family names and design languages found in the file's `name` and `meta` tables.
     static func localizedFamilies(inFontAt url: URL) -> [String: LocalizedFamily] {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return [:] }
 
@@ -77,8 +76,8 @@ nonisolated enum FontNameTable {
             localized.merge(names.localizedFamilies) { current, _ in current }
             let designLanguages = designLanguages(in: data, atSubfont: base)
             guard !localized.isEmpty || !designLanguages.isEmpty else { continue }
-            for name in [names.family, names.typographicFamily] {
-                guard let key = name?.lowercased() else { continue }
+            for name in names.allNames {
+                let key = name.lowercased()
                 var family = mapping[key] ?? LocalizedFamily()
                 family.names.merge(localized) { current, _ in current }
                 family.designLanguages.formUnion(designLanguages)
@@ -235,9 +234,11 @@ nonisolated enum FontNameTable {
     }
 
     private static func familyNames(in records: [UInt16: [UInt16: String]]) -> FamilyNames {
-        FamilyNames(
-            family: records[1]?[0x0409],
-            typographicFamily: records[16]?[0x0409],
+        var allNames: Set<String> = []
+        if let values = records[1]?.values { allNames.formUnion(values) }
+        if let values = records[16]?.values { allNames.formUnion(values) }
+        return FamilyNames(
+            allNames: allNames,
             localizedFamilies: localizedNames(in: records, id: 1),
             localizedTypographicFamilies: localizedNames(in: records, id: 16)
         )
