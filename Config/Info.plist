@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>TypeCase registers and updates your composite fonts in Illustrator and InDesign.</string>
 	<key>SUFeedURL</key>
 	<string>https://github.com/pmgwork/typecase/releases/download/beta/appcast.xml</string>
 	<key>SUPublicEDKey</key>

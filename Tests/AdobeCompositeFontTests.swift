@@ -18,10 +18,25 @@ struct AdobeCompositeFontTests {
         precondition(AdobeCompositeFont.ranges { (0x30...0x39).contains($0.value) } == [0x30...0x39])
         precondition(AdobeCompositeFont.ranges { $0.value == 0 || $0.value == 0x301 }.isEmpty)
 
+        let coverage = Foundation.CharacterSet(charactersIn: "ABDEF１２")
+        precondition(AdobeCompositeFont.supportedRanges([0x41...0x46, 0xFF10...0xFF19], coverage: coverage)
+                     == [0x41...0x42, 0x44...0x46, 0xFF11...0xFF12],
+                     "Only supported glyphs may be exported, with gaps preserved and contiguous codes merged")
+        precondition(AdobeCompositeFont.supportedRanges([0x41...0x46], coverage: Foundation.CharacterSet()).isEmpty)
+        precondition(AdobeCompositeFont.supportedRanges([0xFFFF...0xFFFF], coverage: Foundation.CharacterSet(charactersIn: "\u{FFFF}")).count == 1)
+
         let base = try AdobeCompositeFont(name: "TypeCase-Test", japanese: "HiraKakuProN-W3", latin: "Helvetica", numbers: "Courier")
         let custom = try AdobeCompositeFont(name: "TypeCase-Test", japanese: "HiraKakuProN-W3", latin: "Helvetica", numbers: "Courier", customSets: [
             .init(name: "TypeCase-Symbols", font: "Times-Roman", ranges: [0x21...0x2F, 0x00A5...0x00A5])
         ])
+        for automated in [false, true] {
+            for replaceExisting in [false, true] {
+                do {
+                    _ = try custom.script(for: .illustrator, replaceExisting: replaceExisting, automated: automated)
+                    preconditionFailure("Illustrator payload generation must be blocked for export, registration and updates")
+                } catch AdobeCompositeFont.ValidationError.unavailableTarget {}
+            }
+        }
         let large = try AdobeCompositeFont(name: "TypeCase-Large", japanese: "HiraKakuProN-W3", latin: "Helvetica", numbers: "Courier", customSets: [
             .init(name: "Many-Ranges", font: "Helvetica", ranges: (0..<201).map { index in
                 let code = UInt16(0x1000 + index * 2)
@@ -29,8 +44,13 @@ struct AdobeCompositeFontTests {
             })
         ])
         let largeText = String(decoding: large.illustratorData(), as: UTF8.self)
-        precondition(!largeText.contains("201 beginbfrange"))
-        precondition(largeText.components(separatedBy: "100 beginbfrange").count == 3)
+        precondition(largeText.contains("201 beginbfrange"))
+        precondition(!largeText.contains("100 beginbfrange"))
+        precondition(largeText.components(separatedBy: "beginbfrange").count - 1 == large.fonts.count - 1,
+                     "Illustrator expects exactly one range block per non-base font, even beyond 100 ranges")
+        let reference = try Data(contentsOf: URL(fileURLWithPath: "Tests/Fixtures/AdobeCompositeLargeRanges.bin"))
+        precondition(large.illustratorData() == reference,
+                     "Large-range output must match the independently generated CompositeFontMaker fixture byte for byte")
         for (definition, count) in [(base, 6), (custom, 7)] {
             let data = definition.illustratorData()
             func word(_ offset: Int) -> Int { Int(data[offset]) * 256 + Int(data[offset + 1]) }
@@ -68,8 +88,10 @@ struct AdobeCompositeFontTests {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try base.illustratorData().write(to: folder.appendingPathComponent("base.bin"))
             try custom.illustratorData().write(to: folder.appendingPathComponent("custom.bin"))
-            for target in AdobeCompositeFont.Target.allCases {
+            for target in [AdobeCompositeFont.Target.indesign] {
                 try custom.script(for: target).write(to: folder.appendingPathComponent(target.rawValue + ".jsx"), atomically: true, encoding: .utf8)
+                try custom.script(for: target, automated: true).write(to: folder.appendingPathComponent(target.rawValue + "-automated.jsx"), atomically: true, encoding: .utf8)
+                try custom.script(for: target, replaceExisting: true, automated: true).write(to: folder.appendingPathComponent(target.rawValue + "-update.jsx"), atomically: true, encoding: .utf8)
             }
         }
         print("PASS: Adobe composite names, escaping, character ranges, and binary table structure")

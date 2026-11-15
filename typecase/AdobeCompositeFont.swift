@@ -9,6 +9,14 @@ nonisolated struct AdobeCompositeFont {
         var id: Self { self }
         var title: String { self == .illustrator ? "Illustrator" : "InDesign" }
     }
+    // Native loading and delayed responses did not establish restart safety:
+    // the filtered definition still reproduced a CoolType hang on a later launch.
+    static func availabilityMessage(for target: Target) -> String? {
+        target == .illustrator
+            ? String(localized: "Illustrator export is unavailable while a startup freeze caused by generated composite fonts is being investigated.")
+            : nil
+    }
+
     struct CharacterSet {
         let name: String
         let font: String
@@ -21,7 +29,7 @@ nonisolated struct AdobeCompositeFont {
         }
     }
 
-    enum ValidationError: Error { case invalidName, invalidFontName }
+    enum ValidationError: Error { case invalidName, invalidFontName, unavailableTarget }
 
     let name: String
     /// Kanji, kana, punctuation, symbols, alphabetic, numerals, then custom sets.
@@ -69,6 +77,22 @@ nonisolated struct AdobeCompositeFont {
         return result
     }
 
+    /// A composite should only map characters the chosen face actually owns.
+    /// Broad Unicode script ranges include thousands of absent glyphs; Adobe's
+    /// native composite reader can stall while trying to resolve those mappings.
+    static func supportedRanges(_ ranges: [ClosedRange<UInt16>], coverage: Foundation.CharacterSet) -> [ClosedRange<UInt16>] {
+        var result: [ClosedRange<UInt16>] = []
+        for range in ranges {
+            for code in range {
+                guard let scalar = Unicode.Scalar(UInt32(code)), coverage.contains(scalar) else { continue }
+                if let last = result.last, last.upperBound < UInt16.max, last.upperBound + 1 == code {
+                    result[result.count - 1] = last.lowerBound...code
+                } else { result.append(code...code) }
+            }
+        }
+        return result
+    }
+
     func illustratorData() -> Data {
         let internalName = "ATC-" + Data(name.utf8).hex
         let cmapNames = fonts.map { $0 + "-UniJIS-UTF16-H" }
@@ -86,17 +110,16 @@ nonisolated struct AdobeCompositeFont {
             let ranges = index < 6 ? Self.standardRanges[index] : customSets[index - 6].ranges
             lines += ["\(index) beginusematrix [1.000000 0 0 1.000000 0 0.000000] endusematrix",
                       "\(index) usefont"]
-            // CMap range blocks contain at most 100 entries.
-            for start in stride(from: 0, to: max(1, ranges.count), by: 100) {
-                let chunk = ranges[start..<min(start + 100, ranges.count)]
-                lines += ["\(chunk.count) beginbfrange"]
-                lines += chunk.map { range in
-                    let low = String(format: "%04x", Int(range.lowerBound))
-                    let high = String(format: "%04x", Int(range.upperBound))
-                    return "<\(low)> <\(high)> <\(low)> "
-                }
-                lines += ["endbfrange"]
+            // Illustrator's rearranged-font reader expects one range block
+            // per usefont, matching RLBL's range count and the reference writer.
+            // Do not split this as if it were a standalone CMap.
+            lines += ["\(ranges.count) beginbfrange"]
+            lines += ranges.map { range in
+                let low = String(format: "%04x", Int(range.lowerBound))
+                let high = String(format: "%04x", Int(range.upperBound))
+                return "<\(low)> <\(high)> <\(low)> "
             }
+            lines += ["endbfrange"]
         }
         lines += ["endrearrangedfont", "end", "%%EndResource", "%%EOF", ""]
         let postscript = Data(lines.joined(separator: "\r").utf8)
@@ -168,7 +191,8 @@ nonisolated struct AdobeCompositeFont {
         }.joined() + "\""
     }
 
-    func script(for target: Target) -> String {
+    func script(for target: Target, replaceExisting: Bool = false, automated: Bool = false) throws -> String {
+        guard Self.availabilityMessage(for: target) == nil else { throw ValidationError.unavailableTarget }
         let missing = Self.literal(String(localized: "Activate these fonts in Adobe before registering the composite font:"))
         let exists = Self.literal(String(localized: "A composite font with this name already exists. Export again with a different name."))
         let failed = Self.literal(String(localized: "The composite font could not be registered:"))
@@ -183,10 +207,16 @@ nonisolated struct AdobeCompositeFont {
                 return Self.literal(String(hex[start..<end]))
             }.joined(separator: " +\n")
             body = """
+            function hasMissing(name) {
+                for (var j = 0; j < missing.length; j++) {
+                    if (missing[j] === name) return true;
+                }
+                return false;
+            }
             var missing = [];
             for (var i = 0; i < fonts.length; i++) {
                 try { app.textFonts.getByName(fonts[i]); }
-                catch (_) { if (missing.join("|").indexOf(fonts[i]) < 0) missing.push(fonts[i]); }
+                catch (_) { if (!hasMissing(fonts[i])) missing.push(fonts[i]); }
             }
             if (missing.length) throw new Error(\(missing) + "\\n" + missing.join("\\n"));
             var root = new Folder(Folder.userData.fsName + "/Adobe/Adobe Illustrator " + parseInt(app.version, 10) + "/" + app.locale);
@@ -199,8 +229,10 @@ nonisolated struct AdobeCompositeFont {
             var alternate = new Folder(root.fsName + "/" + (app.locale.indexOf("ja") === 0 ? "Composite Fonts" : \(Self.literal("合成フォント"))));
             if (!folder.exists && alternate.exists) folder = alternate;
             var destination = new File(folder.fsName + "/" + name);
-            if (destination.exists) throw new Error(\(exists));
+            if (destination.exists && !replaceExisting) throw new Error("TYPECASE_EXISTS");
             ensureFolder(folder);
+            var backup = new File(folder.fsName + "/" + name + ".typecase-backup");
+            if (backup.exists) throw new Error(backup.fsName);
             var temporary = new File(folder.fsName + "/" + name + ".typecase-tmp");
             if (temporary.exists) throw new Error(temporary.fsName);
             var hex = \(chunks);
@@ -212,14 +244,23 @@ nonisolated struct AdobeCompositeFont {
                 var written = temporary.write(binary);
                 var closed = temporary.close();
                 if (!written || !closed || temporary.length !== binary.length) throw new Error(temporary.error || "Incomplete write");
-                if (destination.exists) throw new Error(\(exists));
-                if (!temporary.rename(name)) throw new Error(temporary.error);
+                if (destination.exists && !replaceExisting) throw new Error("TYPECASE_EXISTS");
+                var backedUp = false;
+                if (destination.exists) {
+                    if (!destination.rename(name + ".typecase-backup")) throw new Error(destination.error);
+                    backedUp = true;
+                }
+                if (!temporary.rename(name)) {
+                    if (backedUp && !backup.rename(name)) throw new Error("Could not restore: " + backup.fsName);
+                    throw new Error(temporary.error);
+                }
+                if (backedUp) backup.remove();
             } catch (writeError) {
                 try { temporary.close(); } catch (_) {}
                 if (temporary.exists) temporary.remove();
                 throw writeError;
             }
-            alert(\(Self.literal(String(localized: "The composite font is registered. Restart Illustrator to select it from the font menu."))));
+            if (!automated) alert(\(Self.literal(String(localized: "The composite font is registered. Restart Illustrator to select it from the font menu."))));
             """
         case .indesign:
             let sets = customSets.map { set in
@@ -227,6 +268,12 @@ nonisolated struct AdobeCompositeFont {
             }.joined(separator: ",\n")
             body = """
             var available = app.fonts.everyItem().postscriptName;
+            function hasMissing(name) {
+                for (var j = 0; j < missing.length; j++) {
+                    if (missing[j] === name) return true;
+                }
+                return false;
+            }
             var resolved = [], missing = [];
             for (var i = 0; i < fonts.length; i++) {
                 var found = null;
@@ -234,34 +281,74 @@ nonisolated struct AdobeCompositeFont {
                     if (available[k] === fonts[i] && app.fonts[k].status === FontStatus.INSTALLED) { found = app.fonts[k]; break; }
                 }
                 resolved.push(found);
-                if (!found && missing.join("|").indexOf(fonts[i]) < 0) missing.push(fonts[i]);
+                if (!found && !hasMissing(fonts[i])) missing.push(fonts[i]);
             }
             if (missing.length) throw new Error(\(missing) + "\\n" + missing.join("\\n"));
-            if (app.compositeFonts.itemByName(name).isValid) throw new Error(\(exists));
+            var existing = app.compositeFonts.itemByName(name);
+            if (existing.isValid && !replaceExisting) throw new Error("TYPECASE_EXISTS");
             var custom = [\(sets)];
-            var composite = app.compositeFonts.add({name: name});
+            var updating = existing.isValid;
+            var composite = updating ? existing : app.compositeFonts.add({name: name});
+            // Preserve the composite's identity so documents keep referring to it.
+            var original = [];
+            function properties(entry, index) {
+                var value = {appliedFont: entry.appliedFont, fontStyle: entry.fontStyle};
+                // Adobe makes the base entry's size read-only.
+                if (index > 0) {
+                    value.relativeSize = entry.relativeSize; value.horizontalScale = entry.horizontalScale;
+                    value.verticalScale = entry.verticalScale; value.baselineShift = entry.baselineShift;
+                    value.scaleOption = entry.scaleOption;
+                }
+                if (index >= 6) { value.name = entry.name; value.customCharacters = entry.customCharacters; value.label = entry.label; }
+                return value;
+            }
+            if (updating) {
+                for (var p = 0; p < composite.compositeFontEntries.length; p++)
+                    original.push(properties(composite.compositeFontEntries[p], p));
+            }
             try {
                 for (var n = 0; n < fonts.length; n++) {
-                    var entry = n < 6 ? composite.compositeFontEntries[n] : composite.compositeFontEntries.add({name: custom[n - 6].name});
-                    if (n >= 6) entry.customCharacters = custom[n - 6].characters;
+                    var entry = n < composite.compositeFontEntries.length
+                        ? composite.compositeFontEntries[n] : composite.compositeFontEntries.add({name: custom[n - 6].name});
+                    if (n >= 6) { entry.name = custom[n - 6].name; entry.customCharacters = custom[n - 6].characters; }
                     entry.appliedFont = resolved[n];
                     if (n > 0) { entry.relativeSize = 100; entry.horizontalScale = 100; entry.verticalScale = 100; entry.baselineShift = 0; }
                 }
-            } catch (entryError) { composite.remove(); throw entryError; }
-            alert(\(Self.literal(String(localized: "The composite font is registered in InDesign. You can select it from the font menu in a new document."))));
+                while (composite.compositeFontEntries.length > fonts.length)
+                    composite.compositeFontEntries[composite.compositeFontEntries.length - 1].remove();
+            } catch (entryError) {
+                if (!updating) composite.remove();
+                else {
+                    while (composite.compositeFontEntries.length > original.length)
+                        composite.compositeFontEntries[composite.compositeFontEntries.length - 1].remove();
+                    for (var r = 0; r < original.length; r++) {
+                        var restored = r < composite.compositeFontEntries.length ? composite.compositeFontEntries[r]
+                            : composite.compositeFontEntries.add({name: original[r].name});
+                        restored.properties = original[r];
+                    }
+                }
+                throw entryError;
+            }
+            if (!automated) alert(\(Self.literal(String(localized: "The composite font is registered in InDesign. You can select it from the font menu in a new document."))));
             """
         }
         return """
-        #target \(target.rawValue)
+        \(automated ? "" : "#target " + target.rawValue)
         /*
         \(Self.license)
         */
         (function () {
             var name = \(Self.literal(name));
+            var replaceExisting = \(replaceExisting ? "true" : "false");
+            var automated = \(automated ? "true" : "false");
             var fonts = \(fontArray);
             try {
                 \(body)
-            } catch (error) { alert(\(failed) + "\\n" + error.message); }
+                return "TYPECASE_OK";
+            } catch (error) {
+                if (automated) return error.message === "TYPECASE_EXISTS" ? "TYPECASE_EXISTS" : "TYPECASE_ERROR\\n" + error.message;
+                alert(\(failed) + "\\n" + (error.message === "TYPECASE_EXISTS" ? \(exists) : error.message));
+            }
         })();
 
         """
