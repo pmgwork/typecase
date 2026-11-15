@@ -56,12 +56,13 @@ final class FontCatalog {
     /// face order. Families without duplicates have no entry.
     private(set) var duplicatesByFamily: [FontFamily.ID: [FontDuplicate]] = [:]
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let engine = FontScanEngine()
     private let registrar = FontRegistrar()
     private let folderMonitor = FolderMonitor()
     private let registrationQueue = SerialWorkQueue()
     private let coverage = FontCoverage()
+    private let similarity = FontSimilarity()
 
     @ObservationIgnored private var activeManagedNames: Set<String> = []
     /// Names the user deactivated since the last installed-font scan. The scan's
@@ -96,7 +97,8 @@ final class FontCatalog {
     private static let smartFiltersKey = "smartFilters"
     private static let quickCollectionKey = "quickCollection"
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         favorites = Set(defaults.stringArray(forKey: "favoriteFamilies") ?? [])
         userTags = (defaults.dictionary(forKey: "familyTags") as? [String: [String]] ?? [:])
             .mapValues(Set.init)
@@ -107,6 +109,7 @@ final class FontCatalog {
         leftoverTemporaryFiles = (defaults.stringArray(forKey: Self.temporaryFilesKey) ?? [])
             .map { URL(fileURLWithPath: $0) }
         mixedPairs = Self.loadMixedPairs(defaults: defaults)
+        migrateSavedComparisonsToTags()
         smartFilters = defaults.data(forKey: Self.smartFiltersKey)
             .flatMap { try? JSONDecoder().decode([SmartFilter].self, from: $0) } ?? []
         quickCollection = Set(defaults.stringArray(forKey: Self.quickCollectionKey) ?? [])
@@ -280,27 +283,30 @@ final class FontCatalog {
         guard let normalized = Self.normalizedTag(newName) else { return nil }
         let oldKey = Self.tagKey(tag)
         let newKey = Self.tagKey(normalized)
+        let target = oldKey == newKey ? normalized : (canonicalTag(forKey: newKey) ?? normalized)
         var didChange = false
 
         let knownMatches = knownTags.filter { Self.tagKey($0) == oldKey }
-        if !knownMatches.isEmpty {
+        if !knownMatches.isEmpty && (oldKey != newKey || knownMatches != [target]) {
             knownTags.subtract(knownMatches)
             didChange = true
         }
         for (familyID, tags) in userTags where tags.contains(where: { Self.tagKey($0) == oldKey }) {
+            let matching = tags.filter { Self.tagKey($0) == oldKey }
+            if oldKey == newKey && matching == [target] { continue }
             var updated = tags.filter { Self.tagKey($0) != oldKey }
             if !updated.contains(where: { Self.tagKey($0) == newKey }) {
-                updated.insert(normalized)
+                updated.insert(target)
             }
             userTags[familyID] = updated
             didChange = true
         }
         if didChange, !knownTags.contains(where: { Self.tagKey($0) == newKey }) {
-            knownTags.insert(normalized)
+            knownTags.insert(target)
         }
         guard didChange else { return nil }
         saveTags()
-        return normalized
+        return target
     }
 
     /// Trims and collapses whitespace; empty names are rejected.
@@ -532,6 +538,52 @@ final class FontCatalog {
         mixedPairs.append(pair)
         saveMixedPairs()
         return pair
+    }
+
+    /// Updating preserves the identity and list selection of the saved pair.
+    @discardableResult
+    func updateMixedPair(id: UUID, references: [MixedScript: FontFaceReference],
+                         typesetting: TypesettingOptions?) -> FontPair? {
+        guard let index = mixedPairs.firstIndex(where: { $0.id == id }),
+              let japanese = references[.japanese], let latin = references[.latin] else { return nil }
+        let pair = FontPair(id: id, japanese: japanese, latin: latin,
+                            numbers: references[.numbers], symbols: references[.symbols], typesetting: typesetting)
+        mixedPairs[index] = pair
+        saveMixedPairs()
+        return pair
+    }
+
+    /// Keeps the compared families as an ordinary tag. Styles of one family
+    /// collapse to one membership; an existing tag keeps its other members.
+    @discardableResult
+    func saveFamiliesAsTag(name: String, familyIDs: [FontFamily.ID]) -> String? {
+        let ids = Set(familyIDs)
+        guard !ids.isEmpty, let normalized = Self.normalizedTag(name) else { return nil }
+        let tag = canonicalTag(forKey: Self.tagKey(normalized)) ?? normalized
+        var changed = knownTags.insert(tag).inserted
+        for id in ids {
+            if userTags[id, default: []].insert(tag).inserted { changed = true }
+        }
+        if changed { saveTags() }
+        return tag
+    }
+
+    /// Read the former format once, keeping its source data for recovery.
+    /// IDs are sufficient even before scanning, including unavailable fonts.
+    private func migrateSavedComparisonsToTags() {
+        let migrationKey = "savedComparisonsMigratedToTags"
+        guard !defaults.bool(forKey: migrationKey),
+              let data = defaults.data(forKey: "savedComparisons"),
+              let comparisons = try? JSONDecoder().decode([LegacyComparison].self, from: data) else { return }
+        for comparison in comparisons {
+            saveFamiliesAsTag(name: comparison.name, familyIDs: comparison.fonts.map(\.familyID))
+        }
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    private struct LegacyComparison: Decodable {
+        let name: String
+        let fonts: [FontFaceReference]
     }
 
     /// The fonts a new pair starts with: the macOS standard for each part of
@@ -771,7 +823,7 @@ final class FontCatalog {
             let isActive = inUse.contains(url) || scope != .none
             // A copy TypeCase activated from a folder can be turned off; one
             // installed or loaded some other way stays.
-            let activatedHere = scope == .user && isInFolder
+            let activatedHere = scope.isRegistered && isInFolder
                 && !(cached?.descriptorNames ?? names).isDisjoint(with: activeManagedNames)
             let isMovable = values?.isRegularFile == true && values?.isSymbolicLink != true
                 && url.resolvingSymlinksInPath() == url && FileManager.default.isDeletableFile(atPath: url.path)
@@ -846,40 +898,50 @@ final class FontCatalog {
             let outcomes = await registrationQueue.enqueue { [registrar] in await registrar.synchronize(actions) }
             let urls = Set(files.map(\.url))
             await coverage.invalidate(urls: urls)
+            await similarity.invalidate(urls: urls)
             FontResolver.shared.invalidate(names: Set(files.flatMap(\.names)), urls: urls)
             return outcomes
         }
 
         var moved: Set<URL> = []
-        // Whatever stays behind is turned back on, so a failure leaves the
-        // library as it was.
-        defer {
-            if !active.isEmpty || !moved.isEmpty {
-                let restore = active.filter { !moved.contains($0.url) }
-                Task { @MainActor in
-                    _ = await register(true, restore)
-                    refresh()
+        var didChangeTemporary = false
+        do {
+            if let failure = await register(false, active).first(where: { !$0.succeeded }) {
+                throw NSError(domain: "TypeCase.DuplicateCleanup", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: failure.errorDescription ?? failure.url.lastPathComponent
+                ])
+            }
+            // An installed copy still resolves until it moves; every other copy
+            // must already be out of Core Text's way.
+            let registered = Set(active.map(\.url))
+            for file in removing where !file.isActive || registered.contains(file.url) {
+                for name in file.names {
+                    let font = CTFontCreateWithName(name as CFString, 12, nil)
+                    let resolved = CTFontCopyAttribute(font, kCTFontURLAttribute) as? URL
+                    guard resolved?.standardizedFileURL != file.url else { throw changed }
                 }
             }
-        }
-        if let failure = await register(false, active).first(where: { !$0.succeeded }) {
-            throw NSError(domain: "TypeCase.DuplicateCleanup", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: failure.errorDescription ?? failure.url.lastPathComponent
-            ])
-        }
-        // An installed copy still resolves until it moves; every other copy
-        // must already be out of Core Text's way.
-        let registered = Set(active.map(\.url))
-        for file in removing where !file.isActive || registered.contains(file.url) {
-            for name in file.names {
-                let font = CTFontCreateWithName(name as CFString, 12, nil)
-                let resolved = CTFontCopyAttribute(font, kCTFontURLAttribute) as? URL
-                guard resolved?.standardizedFileURL != file.url else { throw changed }
+            for file in removing {
+                try FileManager.default.trashItem(at: file.url, resultingItemURL: nil)
+                moved.insert(file.url)
+                if temporaryFiles.removeValue(forKey: file.url.standardizedFileURL) != nil {
+                    didChangeTemporary = true
+                }
             }
+        } catch {
+            if didChangeTemporary { storeActivation() }
+            // Whatever stays behind is turned back on, so a failure leaves the
+            // library as it was.
+            let restore = active.filter { !moved.contains($0.url) }
+            _ = await register(true, restore)
+            if !restore.isEmpty || !moved.isEmpty {
+                refresh()
+            }
+            throw error
         }
-        for file in removing {
-            try FileManager.default.trashItem(at: file.url, resultingItemURL: nil)
-            moved.insert(file.url)
+        if didChangeTemporary { storeActivation() }
+        if !moved.isEmpty {
+            refresh()
         }
     }
 
@@ -1015,6 +1077,8 @@ final class FontCatalog {
 
     private func performRefresh(changedPaths: Set<URL>?) async {
         let roots = folders
+        let initialRegistrationRevision = userRegistrationRevision
+        let wasUpdatingActivation = isUpdatingActivation
         // File events cannot change unrelated installed families. Full scans
         // (launch, activation, wake, manual refresh, recovery) reconcile that set.
         let seeds = changedPaths == nil ? await installedFaceSeeds() : installedSeeds
@@ -1030,6 +1094,11 @@ final class FontCatalog {
             changedPaths: changedPaths
         ))
 
+        if changedPaths == nil && !wasUpdatingActivation && !isUpdatingActivation
+            && initialRegistrationRevision == userRegistrationRevision {
+            deactivatedManagedNames.removeAll()
+        }
+
         // Grouping and localized name sorting can be expensive for large font
         // libraries. Only apply the snapshot if activation has not
         // changed while the background work was running.
@@ -1044,12 +1113,23 @@ final class FontCatalog {
             ? await Task.detached(priority: .userInitiated) {
                 let old = Set(oldInstalled + oldFolder)
                 let new = Set(output.installedRecords + output.folderRecords)
-                let affected = Set(old.symmetricDifference(new).map { Self.familyID(for: $0.family) })
+                let diff = old.symmetricDifference(new)
+                let changedPSNames = Set(diff.map(\.face.postScriptName))
+                var affected = Set(diff.map { Self.familyID(for: $0.family) })
+                for record in oldInstalled + oldFolder where changedPSNames.contains(record.face.postScriptName) {
+                    affected.insert(Self.familyID(for: record.family))
+                }
+                for record in output.installedRecords + output.folderRecords
+                where changedPSNames.contains(record.face.postScriptName) {
+                    affected.insert(Self.familyID(for: record.family))
+                }
+                let allInstalledNames = Set(output.installedRecords.map(\.face.postScriptName))
                 if canReuseFamilies {
                     let rebuilt = Self.group(
                         installedRecords: output.installedRecords.filter { affected.contains(Self.familyID(for: $0.family)) },
                         folderRecords: output.folderRecords.filter { affected.contains(Self.familyID(for: $0.family)) },
-                        activeNames: activeNames, deactivatedNames: deactivatedNames
+                        activeNames: activeNames, deactivatedNames: deactivatedNames,
+                        installedNames: allInstalledNames
                     )
                     return (previousFamilies.filter { !affected.contains($0.id) } + rebuilt)
                         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -1078,7 +1158,9 @@ final class FontCatalog {
             }.map { $0.face.postScriptName })
             for url in changedFiles { metadataCache.removeValue(forKey: url) }
             variableInfoCache.remove { names.contains($0) }
+            OpenTypeFeatureReader.invalidate(urls: changedFiles)
             await coverage.invalidate(urls: changedFiles)
+            await similarity.invalidate(urls: changedFiles)
         }
 
         if output.hasChanges || !hasLoadedOnce {
@@ -1337,6 +1419,7 @@ final class FontCatalog {
                     let successful = outcomes.filter(\.succeeded)
                     let urls = Set(successful.map(\.url))
                     await self.coverage.invalidate(urls: urls)
+                    await self.similarity.invalidate(urls: urls)
                     let changedNames = Set(successful.flatMap(\.names))
                     if !changedNames.isEmpty {
                         self.regroup(affectedBy: changedNames)
@@ -1451,6 +1534,28 @@ final class FontCatalog {
         await coverage.matchingFamilies(families, scalars: scalars)
     }
 
+    // MARK: - Similarity
+
+    /// How far each family of the anchor's script looks from the anchor, for
+    /// ordering the list by similarity; nil when the anchor is gone. Each
+    /// family is measured in the face closest to the anchor's weight, and
+    /// symbol fonts are left out.
+    func similarityDistances(to anchor: SimilarityAnchor) async -> [FontFamily.ID: Float]? {
+        guard let family = familyByID[anchor.familyID],
+              let face = anchor.postScriptName.flatMap({ name in family.faces.first { $0.postScriptName == name } })
+                ?? family.previewFace else { return nil }
+        let language = family.previewLanguage
+        let reference = SimilarityFaceQuery(familyID: family.id, postScriptName: face.postScriptName,
+                                            fileURL: face.fileURL, language: language)
+        let candidates = families.compactMap { other -> SimilarityFaceQuery? in
+            guard other.id != family.id, other.category != .symbols, other.previewLanguage == language,
+                  let match = other.similarityFace(matching: face) else { return nil }
+            return SimilarityFaceQuery(familyID: other.id, postScriptName: match.postScriptName,
+                                       fileURL: match.fileURL, language: language)
+        }
+        return await similarity.distances(from: reference, to: candidates)
+    }
+
     /// The characters of `text` the family's preview face cannot display.
     func missingCharacters(in text: String, for family: FontFamily) async -> [String] {
         guard let face = family.previewFace else { return [] }
@@ -1536,9 +1641,10 @@ final class FontCatalog {
         installedRecords: [FaceRecord],
         folderRecords: [FaceRecord],
         activeNames: Set<String>,
-        deactivatedNames: Set<String>
+        deactivatedNames: Set<String>,
+        installedNames allInstalledNames: Set<String>? = nil
     ) -> [FontFamily] {
-        var installedNames: Set<String> = []
+        var installedNames = allInstalledNames ?? []
         var records: [FaceRecord] = []
         records.reserveCapacity(installedRecords.count + folderRecords.count)
 

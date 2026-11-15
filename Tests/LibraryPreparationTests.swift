@@ -192,6 +192,17 @@ private actor PreparationProbe {
         await gate.begin("release-new")
         await newer.value
         precondition(guarded.presentedOutput?.ids == ["Beta"], "An obsolete cancelled task cannot invalidate newer work")
+
+        // A panel still sliding open holds its results back, then shows them
+        // once it stops.
+        let sliding = LibraryViewState { snapshot, query in try snapshot.filter(query) }
+        sliding.defersInstall = true
+        let held = Task { await sliding.prepare(request("Beta")) { input } }
+        try? await Task.sleep(for: .milliseconds(150))
+        precondition(sliding.presentedOutput == nil, "Results must wait while the panel is moving")
+        sliding.defersInstall = false
+        await held.value
+        precondition(sliding.presentedOutput?.ids == ["Beta"], "Held results must be shown once the panel stops")
     }
 
     nonisolated static func checkBackgroundThread() { precondition(!Thread.isMainThread, "List computation must run away from the UI thread") }

@@ -88,8 +88,12 @@ final class AppSettings {
     /// here so the startup restore can read them before a window opens.
     // Persistence-only state: publishing it invalidates every font preview on
     // each row click, even though no view displays these stored values.
-    private(set) var lastSelection: [String]
-    private(set) var lastLocation: String
+    @ObservationIgnored private(set) var lastSelection: [String]
+    @ObservationIgnored private(set) var lastLocation: String
+    /// A one-shot destination (such as opening a window for an added folder)
+    /// that applies on the next restore without overwriting `lastLocation`.
+    @ObservationIgnored private var pendingLocation: LibrarySelection?
+    @ObservationIgnored nonisolated(unsafe) private var terminationObserver: (any NSObjectProtocol)?
 
     private let defaults: UserDefaults
 
@@ -121,6 +125,21 @@ final class AppSettings {
         lastLocation = defaults.string(forKey: Key.lastLocation) ?? ""
         // The removed PlayGround stored its pages here.
         Key.removedPlayground.forEach(defaults.removeObject(forKey:))
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.flushPendingPreviewColors()
+            }
+        }
+    }
+
+    deinit {
+        if let terminationObserver {
+            NotificationCenter.default.removeObserver(terminationObserver)
+        }
     }
 
     // MARK: - Preview
@@ -249,10 +268,10 @@ final class AppSettings {
         if showAllSection { sections.append(.all) }
         if showFavoritesSection { sections.append(.favorites) }
         if showQuickCollectionSection { sections.append(.quickCollection) }
-        if showMixedSection { sections.append(.mixed) }
-        if showDuplicatesSection { sections.append(.duplicates) }
         if showSystemSection { sections.append(.system) }
         if showLocalSection { sections.append(.local) }
+        if showMixedSection { sections.append(.mixed) }
+        if showDuplicatesSection { sections.append(.duplicates) }
         for provider in FontProviderRegistry.all where isProviderSectionVisible(provider.id) {
             sections.append(.provider(provider))
         }
@@ -315,6 +334,15 @@ final class AppSettings {
         guard sorted != lastSelection else { return }
         lastSelection = sorted
         defaults.set(sorted, forKey: Key.lastSelection)
+    }
+
+    func setPendingLocation(_ location: LibrarySelection) {
+        pendingLocation = location
+    }
+
+    func consumePendingLocation() -> LibrarySelection? {
+        defer { pendingLocation = nil }
+        return pendingLocation
     }
 
     func remember(location: LibrarySelection) {
@@ -528,12 +556,18 @@ extension AppSettings {
     func storePreviewColorsSoon() {
         pendingColorStore?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            store(previewBackgroundColor, forKey: Key.previewBackgroundColor)
-            store(previewTextColor, forKey: Key.previewTextColor)
+            self?.flushPendingPreviewColors()
         }
         pendingColorStore = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    private func flushPendingPreviewColors() {
+        guard pendingColorStore != nil else { return }
+        pendingColorStore?.cancel()
+        pendingColorStore = nil
+        store(previewBackgroundColor, forKey: Key.previewBackgroundColor)
+        store(previewTextColor, forKey: Key.previewTextColor)
     }
 }
 

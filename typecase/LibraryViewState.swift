@@ -32,10 +32,30 @@ nonisolated enum LibrarySortOrder: String, CaseIterable, Identifiable, Sendable 
 @MainActor
 @Observable
 final class LibraryViewState {
-    var selection: Set<FontFamily.ID> = []
-    /// Set by the inspector's Browse Glyphs and Compare: the font list opens
-    /// Quick Look on the selection, growing out of the button.
+    var selection: Set<FontFamily.ID> = [] {
+        didSet {
+            // Programmatic changes have no native lead row yet. Keep the
+            // current focus if possible; a single selection is unambiguous.
+            if selection.count == 1 {
+                focusedSelectionID = selection.first
+            } else if let focusedSelectionID, !selection.contains(focusedSelectionID) {
+                self.focusedSelectionID = nil
+            }
+        }
+    }
+    /// AppKit's lead row, independent of the unordered set of selected IDs.
+    private(set) var focusedSelectionID: FontFamily.ID?
+    /// Set by the inspector's Browse Glyphs: the font list opens Quick Look
+    /// on the selection, growing out of the button.
     var quickLookRequest: QuickLookRequest?
+    /// The comparison panel beside the library is open, in the inspector's place.
+    var isComparing = false
+    /// What the comparison panel shows: the fonts selected when it opened,
+    /// then those added or removed in it. It does not follow the selection.
+    var comparedFonts: [ComparedFont] = []
+    /// Quick Look is reading a font's characters before it opens on the
+    /// glyph page; the inspector's button shows it is working.
+    var isPreparingQuickLook = false
     var searchText = ""
     var librarySelection: LibrarySelection = .section(.all) {
         didSet {
@@ -48,6 +68,7 @@ final class LibraryViewState {
     var isSavingSmartFilter = false
     var category: FontCategory?
     var activationFilter: ActivationFilter = .all
+    var similarityAnchor: SimilarityAnchor?
     var sortOrder: LibrarySortOrder = .name
     var previewText = "" { didSet { syncListPreviewText() } }
     /// The text the list's rows draw. It follows `previewText` once the list
@@ -65,6 +86,11 @@ final class LibraryViewState {
     init(compute: @escaping @Sendable (LibraryFilterSnapshot, LibraryFilterRequest) async throws -> LibraryFilterMatches = LibraryFilterSnapshot.compute) {
         self.compute = compute
     }
+
+    /// While true, prepared results wait before they are shown. Building the
+    /// native list blocks the main thread, so a panel still sliding open
+    /// would drop frames.
+    @ObservationIgnored var defersInstall = false
 
     @ObservationIgnored private var appliedCoverage: AppliedCoverage?
     @ObservationIgnored private var coverageTask: Task<Void, Never>?
@@ -101,6 +127,31 @@ final class LibraryViewState {
         )
     }
 
+    var hasRightPanel: Bool { isComparing || similarityAnchor != nil }
+
+    func showSimilarFonts(to anchor: SimilarityAnchor) {
+        isComparing = false
+        similarityAnchor = anchor
+    }
+
+    func closeRightPanel() {
+        isComparing = false
+        similarityAnchor = nil
+    }
+
+    func compareSimilarFont(_ candidate: FontFamily, reference: FontFamily, anchor: SimilarityAnchor) {
+        guard reference.id == anchor.familyID,
+              let referenceFace = reference.faces.first(where: { $0.postScriptName == anchor.postScriptName })
+                ?? reference.previewFace,
+              let candidateFace = candidate.similarityFace(matching: referenceFace) else { return }
+        comparedFonts = [
+            ComparedFont(familyID: reference.id, faceID: referenceFace.id, choosesStyle: false),
+            ComparedFont(familyID: candidate.id, faceID: candidateFace.id, choosesStyle: false)
+        ]
+        similarityAnchor = nil
+        isComparing = true
+    }
+
     func hasPreparedResult(for request: LibraryFilterRequest) -> Bool {
         presentedRequest == request || preparedResults.value(forKey: request) != nil
     }
@@ -108,8 +159,7 @@ final class LibraryViewState {
     func coverageFilter(catalog: FontCatalog) -> Set<FontFamily.ID>? {
         // While the next text's coverage is computed, the last applied one
         // keeps filtering, so fonts do not reappear for a moment.
-        guard let appliedCoverage,
-              appliedCoverage.familiesRevision == catalog.familiesRevision else { return nil }
+        guard filtersByCoverage, let appliedCoverage else { return nil }
         return appliedCoverage.matches
     }
 
@@ -132,6 +182,8 @@ final class LibraryViewState {
             try Task.checkCancellation()
             guard sequence == preparationSequence else { return }
             if let cached = preparedResults.value(forKey: request) {
+                try await waitWhileInstallDeferred()
+                guard sequence == preparationSequence else { return }
                 install(cached) {
                     presentedOutput = cached
                     presentedRequest = request
@@ -153,6 +205,8 @@ final class LibraryViewState {
                                       ids: matches.ids, sectionIsEmpty: matches.sectionIsEmpty,
                                       mixedPairs: matches.mixedPairs)
             preparedResults.insert(output, forKey: request, cost: max(1, output.ids.count))
+            try await waitWhileInstallDeferred()
+            guard sequence == preparationSequence else { return }
             install(output) {
                 presentedOutput = output
                 presentedRequest = request
@@ -160,6 +214,12 @@ final class LibraryViewState {
         } catch {
             // Filtering has no I/O failure mode; its only thrown error is
             // cancellation. A cancelled request must never publish results.
+        }
+    }
+
+    private func waitWhileInstallDeferred() async throws {
+        while defersInstall {
+            try await Task.sleep(for: .milliseconds(16))
         }
     }
 
@@ -202,13 +262,31 @@ final class LibraryViewState {
         var query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         var category = category
         var activation = activationFilter
-        if case .smartFilter(let id) = librarySelection, let base = catalog.smartFilter(withID: id) {
-            scope = base.scopeSelection
-            query = query.isEmpty ? base.query : query
-            category = category ?? base.category
-            activation = activation == .all ? base.activationFilter : activation
+        var base: SmartFilter?
+        if case .smartFilter(let id) = librarySelection, let saved = catalog.smartFilter(withID: id) {
+            base = saved
+            scope = saved.scopeSelection
+            query = query.isEmpty ? saved.query : query
+            category = category ?? saved.category
+            activation = activation == .all ? saved.activationFilter : activation
         }
         var filter = SmartFilter(name: "", scope: scope, query: query, category: category, activation: activation)
+        filter.language = base?.language
+        filter.tag = base?.tag
+        filter.favoritesOnly = base?.favoritesOnly
+        // Fonts In names where the fonts come from; a tag and favorites are
+        // criteria of their own. Started from one, the filter takes it as
+        // its criterion and looks through every font.
+        switch filter.scopeSelection {
+        case .tag(let tag):
+            filter.tag = tag
+            filter.scopeSelection = .section(.all)
+        case .section(.favorites):
+            filter.favoritesOnly = true
+            filter.scopeSelection = .section(.all)
+        default:
+            break
+        }
         filter.name = filter.suggestedName
         return filter
     }
@@ -292,8 +370,11 @@ final class LibraryViewState {
         coverageTask = nil
     }
 
+    /// Whether `previewText` restricts results to fonts covering its characters.
+    var filtersByCoverage = true
+
     private func syncListPreviewText() {
-        guard presentedRequest.map({ $0.coverageText == previewCoverageText }) ?? true,
+        guard !filtersByCoverage || (presentedRequest.map({ $0.coverageText == previewCoverageText }) ?? true),
               listPreviewText != previewText else { return }
         listPreviewText = previewText
     }
@@ -353,7 +434,9 @@ final class LibraryViewState {
         if !settings.lastSelection.isEmpty {
             selection = Set(settings.lastSelection)
         }
-        if let location = settings.lastLibrarySelection {
+        if let pending = settings.consumePendingLocation() {
+            librarySelection = pending
+        } else if let location = settings.lastLibrarySelection {
             librarySelection = location
         }
         // A hidden destination has no sidebar row to select.
@@ -370,6 +453,11 @@ final class LibraryViewState {
         return catalog.families.filter { ids.contains($0.id) }
     }
 
+    /// Saved mixes keep their catalog order, independent of Set iteration.
+    func selectedMixedPairs(catalog: FontCatalog) -> [FontPair] {
+        catalog.mixedPairs.filter { selection.contains($0.selectionID) }
+    }
+
     /// What the comparison draws: a selected family in its preview style and
     /// each selected style row in its own face, in library order.
     func selectedComparisonFaces(catalog: FontCatalog) -> [(family: FontFamily, face: FontFace?)] {
@@ -383,16 +471,94 @@ final class LibraryViewState {
         }
     }
 
-    /// The selection the inspector describes: a lone style row stands for its
-    /// family, so selecting one style still shows the family's details.
+    /// Adds dropped rows in order without changing the library selection.
+    /// A family and its individual styles are separate comparison entries.
+    @discardableResult
+    func addComparisonFonts(_ selectionIDs: [String], families: [FontFamily.ID: FontFamily]) -> Bool {
+        var added = false
+        for id in selectionIDs {
+            let familyID: FontFamily.ID
+            let faceID: FontFace.ID?
+            let choosesStyle: Bool
+            if let style = StyleSelectionID.parse(id) {
+                guard let family = families[style.familyID],
+                      let face = family.faces.first(where: {
+                          StyleSelectionID.make(familyID: family.id, face: $0) == id
+                      }) else { continue }
+                familyID = family.id
+                faceID = face.id
+                choosesStyle = false
+            } else {
+                guard let family = families[id], family.previewFace != nil else { continue }
+                familyID = family.id
+                faceID = nil
+                choosesStyle = true
+            }
+            guard !comparedFonts.contains(where: {
+                $0.familyID == familyID && $0.choosesStyle == choosesStyle
+                    && (choosesStyle || $0.faceID == faceID)
+            }) else { continue }
+            comparedFonts.append(ComparedFont(familyID: familyID, faceID: faceID, choosesStyle: choosesStyle))
+            added = true
+        }
+        return added
+    }
+
+    /// Opens the comparison panel on the fonts selected now.
+    func startComparison(catalog: FontCatalog) {
+        similarityAnchor = nil
+        comparedFonts = selectedComparisonFaces(catalog: catalog).map {
+            ComparedFont(familyID: $0.family.id, faceID: $0.face?.id, choosesStyle: $0.face == nil)
+        }
+        isComparing = true
+    }
+
+    /// The font of the row selected last: a family in its preview style, or a
+    /// style row in its own face.
+    func focusedFace(catalog: FontCatalog) -> (family: FontFamily, face: FontFace?)? {
+        guard let id = focusedSelectionID else { return nil }
+        if let style = StyleSelectionID.parse(id) {
+            guard let family = catalog.familyByID[style.familyID] else { return nil }
+            return (family, family.faces.first { StyleSelectionID.make(familyID: family.id, face: $0) == id })
+        }
+        return catalog.familyByID[id].map { ($0, nil) }
+    }
+
+    /// The row selected last, which the inspector and Quick Look describe;
+    /// the comparison panel is where several are seen together.
+    var focusedSelection: Set<String> {
+        focusedSelectionID.map { [$0] } ?? []
+    }
+
+    /// The selection the inspector describes: the row selected last, where a
+    /// style row stands for its family, so selecting one style still shows
+    /// the family's details.
     var inspectorSelection: Set<String> {
-        guard selection.count == 1, let id = selection.first,
-              let style = StyleSelectionID.parse(id) else { return selection }
-        return [style.familyID]
+        guard let id = focusedSelectionID else { return [] }
+        return [StyleSelectionID.parse(id)?.familyID ?? id]
+    }
+
+    /// Read the native lead row only when its selection and row projection
+    /// match SwiftUI's current selection. Delayed notifications from an old
+    /// dataset must not redirect the inspector or Quick Look.
+    func focusNativeSelection(row: Int, selectedRows: IndexSet, rowIDs: [FontFamily.ID]) {
+        guard rowIDs.indices.contains(row), selectedRows.contains(row),
+              selectedRows.count == selection.count,
+              selectedRows.allSatisfy({ rowIDs.indices.contains($0) && selection.contains(rowIDs[$0]) }) else { return }
+        focusedSelectionID = rowIDs[row]
     }
 
 
 
+}
+
+/// One font in the comparison panel. A family row can have its style
+/// chosen in the panel; a style row stays that style.
+struct ComparedFont: Identifiable, Hashable {
+    let id = UUID()
+    let familyID: FontFamily.ID
+    var faceID: FontFace.ID?
+    let choosesStyle: Bool
 }
 
 /// The list selection value of an expanded style row. Family ids are folded

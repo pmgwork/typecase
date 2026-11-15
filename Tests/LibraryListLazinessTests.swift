@@ -78,6 +78,27 @@ import SwiftUI
             precondition(isLast, "The last style keeps its separator and inset")
         } else { preconditionFailure("Expected final style row") }
 
+        // Shift-selection follows the native lead row, including when the
+        // range grows upward and the IDs sort in a different order.
+        let selectionState = LibraryViewState()
+        let selectionIDs = [families[2].id, families[10].id, expanded.ids[1]]
+        selectionState.selection = Set(selectionIDs)
+        selectionState.focusNativeSelection(row: 0, selectedRows: IndexSet(0..<3), rowIDs: selectionIDs)
+        precondition(selectionState.focusedSelection == [families[2].id],
+                     "The native lead row wins over ID order")
+        selectionState.focusNativeSelection(row: 2, selectedRows: IndexSet(0..<3), rowIDs: selectionIDs)
+        precondition(selectionState.focusedSelection == [expanded.ids[1]],
+                     "The lead can move without changing the selected set")
+        precondition(selectionState.inspectorSelection == [families[0].id],
+                     "A focused style shows its own family in the inspector")
+        selectionState.focusNativeSelection(row: 0, selectedRows: IndexSet(integer: 0), rowIDs: selectionIDs)
+        precondition(selectionState.focusedSelection == [expanded.ids[1]],
+                     "Stale native selection notifications cannot redirect focus")
+        selectionState.selection = [families[10].id]
+        precondition(selectionState.focusedSelection == [families[10].id])
+        selectionState.selection = []
+        precondition(selectionState.focusedSelection.isEmpty, "Clearing selection clears focus")
+
         let filteredOutput = LibraryViewState.FilterOutput(revision: 2, families: [families[1]],
                                                            ids: [families[1].id], sectionIsEmpty: false)
         let filtered = state.rows(for: filteredOutput, expanded: [], styles: [])

@@ -4,7 +4,7 @@ cd "${0:A:h}/.."
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 testdir=$(mktemp -d /tmp/typecase-performance-tests.XXXXXX)
 trap 'rm -rf "$testdir"' EXIT
-sources=(typecase/{AppLanguage,AppSettings,BoundedCache,DuplicateCleanup,FolderMonitor,FontCatalog,FontClassification,FontCoverage,FontLanguage,FontLibraryRows,FontModels,FontNameTable,FontPair,FontProvider,FontRegistrar,FontResolver,FontScanEngine,FontScanSnapshot,GlyphInventory,LibraryFilterSnapshot,LibraryViewState,SourceIcon,Typesetting}.swift)
+sources=(typecase/{AppLanguage,AppSettings,BoundedCache,CachedSpecimenLine,DuplicateCleanup,FolderMonitor,FontCatalog,FontClassification,FontCoverage,FontFamilyDrop,FontLanguage,FontLibraryRows,FontModels,FontNameTable,FontPair,FontPreviewText,FontProvider,FontRegistrar,FontResolver,FontScanEngine,FontScanSnapshot,FontSimilarity,GlyphInventory,LibraryColumnLayout,LibraryFilterSnapshot,LibraryViewState,LiveColumnSplit,SidebarOutline,SourceIcon,Typesetting}.swift)
 xcrun swiftc -parse-as-library -swift-version 5 -default-isolation MainActor -target "$(uname -m)-apple-macos27.0" \
   -enable-upcoming-feature DisableOutwardActorInference \
   -enable-upcoming-feature InferSendableFromCaptures \
