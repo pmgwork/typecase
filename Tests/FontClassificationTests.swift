@@ -53,6 +53,13 @@ struct FontClassificationTests {
         // Localized names describe the CJK design, not its Latin companion.
         check(.serif, ["Example", "ヒラギノ明朝"], os2: table(kind: 2, serif: 11))
         check(.sansSerif, ["Example", "角ゴシック"], os2: table(kind: 2, serif: 2))
+        check(.antique, ["アンチックAN＋", "ゴシックMB101"], os2: table(kind: 2, serif: 11))
+        check(.antique, ["秀英アンチック＋"])
+        check(.antique, ["PAntiqueAN1pProN"])
+        check(.antique, ["TenMinchoAntique"])
+        check(.antique, ["FOT-AnticCezanne"])
+        check(.unclassified, ["Antique Olive"])
+        check(.unclassified, ["Book Antiqua"])
         check(.serif, ["思源宋體"])
         check(.sansSerif, ["思源黑体"])
         check(.script, ["毛筆楷書"])
@@ -88,6 +95,13 @@ struct FontClassificationTests {
             if name == "Times-Roman" || name == "Helvetica" {
                 precondition(inferred == expected, "Baseline outline recognition must work")
             }
+        }
+        for name in ["PAntiqueANpProN-Regular", "PAntiqueAN1pProN-Medium", "TenMinchoAntique-Regular"] {
+            let font = CTFontCreateWithName(name as CFString, 12, nil)
+            guard CTFontCopyPostScriptName(font) as String == name else { continue }
+            let category = FontClassifier.classify(font: font, family: CTFontCopyFamilyName(font) as String, localizedNames: [])
+            precondition(category == .antique, "Installed Japanese antique face must classify correctly: \(name)")
+            print("PASS: \(name) → antique")
         }
         print("PASS: OpenType/PANOSE/Core Text, CJK names, conservative fallback, family consensus")
 

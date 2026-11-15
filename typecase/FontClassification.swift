@@ -4,6 +4,7 @@ import Foundation
 nonisolated enum FontCategory: String, Codable, CaseIterable, Identifiable, Sendable {
     case sansSerif
     case serif
+    case antique
     case monospaced
     case display
     case script
@@ -18,6 +19,7 @@ nonisolated enum FontCategory: String, Codable, CaseIterable, Identifiable, Send
         switch self {
         case .sansSerif: "Sans Serif"
         case .serif: "Serif"
+        case .antique: "Antique"
         case .monospaced: "Monospaced"
         case .display: "Display"
         case .script: "Script / Handwriting"
@@ -30,6 +32,7 @@ nonisolated enum FontCategory: String, Codable, CaseIterable, Identifiable, Send
         switch self {
         case .sansSerif: String(localized: "Sans Serif")
         case .serif: String(localized: "Serif")
+        case .antique: String(localized: "Antique (Japanese)")
         case .monospaced: String(localized: "Monospaced")
         case .display: String(localized: "Display")
         case .script: String(localized: "Script / Handwriting")
@@ -53,6 +56,18 @@ nonisolated enum FontClassifier {
     }
 
     static func classify(names: [String], symbolicTraits: UInt32 = 0, os2: Data? = nil) -> FontCategory {
+        let name = names.joined(separator: " ").folding(
+            options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+            locale: Locale(identifier: "en_US_POSIX")
+        )
+        // Japanese antique kana can be paired with gothic kanji, so neither
+        // the Latin PANOSE class nor a gothic companion should override it.
+        // Do not treat Latin names like Antique Olive or Book Antiqua as this category.
+        let compact = name.filter { $0.isLetter || $0.isNumber }
+        if containsAny(name, ["アンチック", "アンティック", "アンチーク"])
+            || containsAny(compact, ["antiquean", "anticcezanne", "antiquecezanne", "shueiantique", "minchoantique"]) {
+            return .antique
+        }
         let bytes = os2.map(Array.init) ?? []
         // Offsets are shared by every version of OS/2. Unknown PANOSE values
         // (0 = any, 1 = no fit) are never evidence of a design class.
@@ -62,10 +77,6 @@ nonisolated enum FontClassifier {
             return .monospaced
         }
 
-        let name = names.joined(separator: " ").folding(
-            options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
-            locale: Locale(identifier: "en_US_POSIX")
-        )
         // CJK design names are more useful than the Latin PANOSE values some
         // CJK fonts use for their embedded Latin alphabet.
         if containsAny(name, ["楷書", "楷书", "楷体", "楷體", "行書", "行书", "草書", "草书",

@@ -13,7 +13,6 @@ nonisolated struct LibraryFilterRequest: Hashable, Sendable {
     let catalogRevision: Int
     let coverageRevision: Int
     let coverageText: String
-
     /// Whether the two requests differ only in what they filter out — the
     /// category, activation, or preview text's coverage — so the same list,
     /// in the same order, loses or regains some of its fonts. A search
@@ -122,7 +121,8 @@ nonisolated struct LibraryFilterSnapshot: Sendable {
             // font they exclude does not count toward it.
             if let smartFilter {
                 guard passes(family, query: smartFilter.query, category: smartFilter.category,
-                              activation: smartFilter.activationFilter) else { continue }
+                              activation: smartFilter.activationFilter),
+                      passesExtraCriteria(family, of: smartFilter) else { continue }
             }
             sectionMatches += 1
             if let coverageFilter, !coverageFilter.contains(family.id) { continue }
@@ -184,6 +184,15 @@ nonisolated struct LibraryFilterSnapshot: Sendable {
         case .enabled: return family.isEnabled
         case .disabled: return !family.isEnabled
         }
+    }
+
+    /// A smart filter's criteria beyond the toolbar's: language, tag, and
+    /// favorites.
+    private func passesExtraCriteria(_ family: FontFamily, of filter: SmartFilter) -> Bool {
+        if let language = filter.language, !family.languages.contains(language) { return false }
+        if let tag = filter.tag, !(taggedFamilyIDs[tag.lowercased()]?.contains(family.id) ?? false) { return false }
+        if filter.favoritesOnly == true, !favorites.contains(family.id) { return false }
+        return true
     }
 
     private func addedTime(for family: FontFamily) -> TimeInterval {

@@ -33,6 +33,49 @@ struct PerformanceTests {
         var optional = BoundedCache<String, Int?>(countLimit: 1)
         optional.insert(nil, forKey: "negative")
         precondition(optional.value(forKey: "negative") != nil, "Cache negative lookups")
+
+        // Exercise links across hits, replacement, arbitrary removal and
+        // multi-entry cost eviction against a simple reference LRU.
+        var linked = BoundedCache<Int, Int>(countLimit: 7, costLimit: 15)
+        var reference: [(key: Int, value: Int, cost: Int)] = []
+        var random: UInt64 = 42
+        for step in 0..<10_000 {
+            random = random &* 6364136223846793005 &+ 1
+            let key = Int((random >> 32) % 13)
+            switch random % 5 {
+            case 0, 1:
+                let cost = Int((random >> 16) % 20) + 1
+                linked.insert(step, forKey: key, cost: cost)
+                reference.removeAll { $0.key == key }
+                if cost <= 15 {
+                    while reference.count >= 7 || reference.reduce(0, { $0 + $1.cost }) + cost > 15 {
+                        reference.removeFirst()
+                    }
+                    reference.append((key, step, cost))
+                }
+            case 2:
+                let index = reference.firstIndex { $0.key == key }
+                let expected = index.map { reference.remove(at: $0) }
+                precondition(linked.value(forKey: key) == expected?.value)
+                if let expected { reference.append(expected) }
+            case 3:
+                linked.removeValue(forKey: key)
+                reference.removeAll { $0.key == key }
+            default:
+                if step.isMultiple(of: 11) {
+                    linked.remove { $0.isMultiple(of: 2) }
+                    reference.removeAll { $0.key.isMultiple(of: 2) }
+                }
+            }
+            precondition(linked.count == reference.count)
+            precondition(linked.totalCost == reference.reduce(0, { $0 + $1.cost }))
+        }
+        var copied = linked
+        copied.removeAll()
+        copied.insert(-1, forKey: -1)
+        precondition(linked.count == reference.count, "Copied caches must retain independent LRU links")
+        for entry in reference { precondition(linked.value(forKey: entry.key) == entry.value) }
+
     }
 
     static func testIncrementalScan() async throws {

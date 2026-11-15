@@ -347,8 +347,9 @@ nonisolated enum LibrarySelection: Hashable, Sendable {
     }
 }
 
-/// Saved filters: a destination narrowed by search text, a category, and an
-/// activation status, kept in the sidebar so they apply with one click.
+/// Saved filters: a destination narrowed by search text, a category, a
+/// language, a tag, favorites, and an activation status, kept in the sidebar
+/// so they apply with one click.
 nonisolated struct SmartFilter: Identifiable, Hashable, Codable, Sendable {
     static let symbolName = "line.3.horizontal.decrease.circle"
 
@@ -359,6 +360,12 @@ nonisolated struct SmartFilter: Identifiable, Hashable, Codable, Sendable {
     var query: String
     var category: FontCategory?
     var activation: String
+    /// A language the family must support. Optional, like the two below, so
+    /// filters saved before they existed still decode.
+    var language: FontLanguage?
+    /// A tag the family must carry, besides its destination.
+    var tag: String?
+    var favoritesOnly: Bool?
 
     init(id: UUID = UUID(), name: String, scope: LibrarySelection, query: String,
          category: FontCategory?, activation: ActivationFilter) {
@@ -371,7 +378,8 @@ nonisolated struct SmartFilter: Identifiable, Hashable, Codable, Sendable {
     }
 
     var scopeSelection: LibrarySelection {
-        LibrarySelection(storageKey: scope) ?? .section(.all)
+        get { LibrarySelection(storageKey: scope) ?? .section(.all) }
+        set { scope = newValue.storageKey ?? LibrarySelection.section(.all).storageKey! }
     }
 
     var activationFilter: ActivationFilter {
@@ -383,13 +391,17 @@ nonisolated struct SmartFilter: Identifiable, Hashable, Codable, Sendable {
         var parts: [String] = []
         if !query.isEmpty { parts.append(query) }
         if let category { parts.append(category.title) }
+        if let language { parts.append(language.title) }
+        if let tag { parts.append(tag) }
+        if favoritesOnly == true { parts.append(String(localized: "Favorites")) }
         if activationFilter != .all { parts.append(activationFilter.title) }
         return parts.joined(separator: " · ")
     }
 
     /// Whether the filter narrows its destination at all.
     var hasCriteria: Bool {
-        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || category != nil || activationFilter != .all
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || category != nil
+            || language != nil || tag != nil || favoritesOnly == true || activationFilter != .all
     }
 }
 
