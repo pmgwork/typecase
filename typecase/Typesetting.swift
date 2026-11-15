@@ -389,10 +389,24 @@ nonisolated enum CharacterSpacing {
 /// per face for the session.
 @MainActor
 enum OpenTypeFeatureReader {
-    private static var cache: [String: Set<String>] = [:]
+    private struct CacheKey: Hashable {
+        let postScriptName: String
+        let fileURL: URL?
+    }
+
+    private static var cache: [CacheKey: Set<String>] = [:]
+
+    static func invalidate(urls: Set<URL>) {
+        guard !urls.isEmpty else { return }
+        let normalized = Set(urls.map(\.standardizedFileURL))
+        cache = cache.filter { key, _ in
+            guard let url = key.fileURL else { return true }
+            return !normalized.contains(url)
+        }
+    }
 
     static func tags(postScriptName: String, fileURL: URL?) -> Set<String> {
-        let key = "\(postScriptName)|\(fileURL?.path ?? "")"
+        let key = CacheKey(postScriptName: postScriptName, fileURL: fileURL?.standardizedFileURL)
         if let cached = cache[key] { return cached }
         guard FontResolver.shared.isResolvable(postScriptName: postScriptName, fileURL: fileURL) else {
             return []

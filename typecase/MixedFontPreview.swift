@@ -126,7 +126,8 @@ struct MixedTextEditor: View {
                 size: size,
                 fonts: fonts,
                 typesetting: typesetting,
-                textColor: textColor
+                textColor: textColor,
+                resolutionRevision: FontResolver.shared.revision
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -142,6 +143,7 @@ private struct MixedTextViewRepresentable: NSViewRepresentable {
     let fonts: [MixedScript: PreviewFaceSpec]
     var typesetting = TypesettingOptions()
     var textColor: Color? = nil
+    var resolutionRevision: Int = 0
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
@@ -179,7 +181,13 @@ private struct MixedTextViewRepresentable: NSViewRepresentable {
             textColor: textColor,
             force: true
         )
-        context.coordinator.lastKey = Self.configKey(size: size, textColor: textColor, fonts: fonts, typesetting: typesetting)
+        context.coordinator.lastKey = Self.configKey(
+            size: size,
+            textColor: textColor,
+            fonts: fonts,
+            typesetting: typesetting,
+            resolutionRevision: resolutionRevision
+        )
         return scroll
     }
 
@@ -197,7 +205,13 @@ private struct MixedTextViewRepresentable: NSViewRepresentable {
                 textColor: textColor,
                 force: true
             )
-            context.coordinator.lastKey = Self.configKey(size: size, textColor: textColor, fonts: fonts, typesetting: typesetting)
+            context.coordinator.lastKey = Self.configKey(
+                size: size,
+                textColor: textColor,
+                fonts: fonts,
+                typesetting: typesetting,
+                resolutionRevision: resolutionRevision
+            )
             let length = (textView.string as NSString).length
             textView.setSelectedRange(NSRange(
                 location: min(selected.location, length),
@@ -205,7 +219,13 @@ private struct MixedTextViewRepresentable: NSViewRepresentable {
             ))
             context.coordinator.isApplying = false
         } else {
-            let key = Self.configKey(size: size, textColor: textColor, fonts: fonts, typesetting: typesetting)
+            let key = Self.configKey(
+                size: size,
+                textColor: textColor,
+                fonts: fonts,
+                typesetting: typesetting,
+                resolutionRevision: resolutionRevision
+            )
             if key != context.coordinator.lastKey {
                 context.coordinator.applyMixedAttributes(
                     to: textView,
@@ -229,14 +249,23 @@ private struct MixedTextViewRepresentable: NSViewRepresentable {
         size: CGFloat,
         textColor: Color?,
         fonts: [MixedScript: PreviewFaceSpec],
-        typesetting: TypesettingOptions
+        typesetting: TypesettingOptions,
+        resolutionRevision: Int
     ) -> String {
-        var parts = [String(describing: size), String(describing: textColor), String(describing: typesetting)]
+        var parts = [
+            String(describing: size),
+            String(describing: textColor),
+            String(describing: typesetting),
+            String(resolutionRevision)
+        ]
         for script in MixedScript.allCases {
             if let spec = fonts[script] {
+                let variations = (spec.variations ?? [:]).sorted { $0.key < $1.key }
+                    .map { "\($0.key)=\($0.value)" }
+                    .joined(separator: ",")
                 let features = spec.features.keys.sorted().map { "\($0)=\(spec.features[$0] == true)" }
                     .joined(separator: ",")
-                parts.append("\(script.rawValue)=\(spec.postScriptName)#\(spec.fileURL?.absoluteString ?? "-")#\(features)")
+                parts.append("\(script.rawValue)=\(spec.postScriptName)#\(spec.fileURL?.absoluteString ?? "-")#\(variations)#\(features)")
             }
         }
         return parts.joined(separator: "|")
@@ -271,7 +300,8 @@ private struct MixedTextViewRepresentable: NSViewRepresentable {
                     size: parent.size,
                     textColor: parent.textColor,
                     fonts: parent.fonts,
-                    typesetting: parent.typesetting
+                    typesetting: parent.typesetting,
+                    resolutionRevision: parent.resolutionRevision
                 )
                 isApplying = false
             }
@@ -355,6 +385,14 @@ private struct MixedTextViewRepresentable: NSViewRepresentable {
                 // outside IME input.
                 if marked.location == NSNotFound {
                     storage.removeAttribute(.kern, range: NSRange(location: 0, length: storage.length))
+                } else {
+                    if marked.location > 0 {
+                        storage.removeAttribute(.kern, range: NSRange(location: 0, length: marked.location))
+                    }
+                    let tailStart = NSMaxRange(marked)
+                    if tailStart < storage.length {
+                        storage.removeAttribute(.kern, range: NSRange(location: tailStart, length: storage.length - tailStart))
+                    }
                 }
                 let ctFonts = resolved.mapValues { $0 as CTFont }
                 CharacterSpacing.apply(

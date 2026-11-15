@@ -111,10 +111,12 @@ struct MixedPairRow: View, Equatable {
 
     private var fonts: [MixedScript: PreviewFaceSpec] {
         pair.references.reduce(into: [:]) { result, entry in
+            let face = faces[entry.script]
+            let name = face?.postScriptName ?? entry.reference.postScriptName
             result[entry.script] = PreviewFaceSpec(
-                postScriptName: entry.reference.postScriptName,
-                fileURL: faces[entry.script]?.fileURL,
-                variations: variations[entry.reference.postScriptName],
+                postScriptName: name,
+                fileURL: face?.fileURL,
+                variations: variations[name],
                 features: pair.options.features(for: entry.script)
             )
         }

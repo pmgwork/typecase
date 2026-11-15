@@ -51,6 +51,10 @@ private struct SearchablePopUpButton: NSViewRepresentable {
         CGSize(width: proposal.width ?? TypographyPopUp.styleWidth, height: TypographyPopUp.height)
     }
 
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func updateNSView(_ container: TypographyPopUp.PopUpContainer, context: Context) {
         let button = container.button
         (button as? ListPopUpButton)?.onPress = press
@@ -61,13 +65,15 @@ private struct SearchablePopUpButton: NSViewRepresentable {
         button.isEnabled = enabled
         button.setAccessibilityLabel(title)
         controller.anchor = button
+        context.coordinator.controller = controller
     }
 
-    static func dismantleNSView(_ container: TypographyPopUp.PopUpContainer, coordinator: ()) {
-        // The window may close with the list still open.
-        (container.window?.childWindows ?? [])
-            .compactMap { $0 as? SearchableListPanel }
-            .forEach { $0.close() }
+    static func dismantleNSView(_ container: TypographyPopUp.PopUpContainer, coordinator: Coordinator) {
+        coordinator.controller?.close()
+    }
+
+    final class Coordinator {
+        weak var controller: SearchableListController?
     }
 }
 
