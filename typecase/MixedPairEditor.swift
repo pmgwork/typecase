@@ -21,16 +21,24 @@ final class MixedPairDraft: ObservableObject {
     /// OpenType features and the Japanese–Latin space the pair is saved with.
     @Published var typesetting = TypesettingOptions()
     @Published private(set) var savedPairSelectionID: FontFamily.ID?
+    @Published private(set) var editingPairID: UUID?
     weak var originatingWindow: NSWindow?
 
     /// Seeds the editor with the fonts a new pair starts from.
     func begin(with defaults: [MixedScript: FontFaceReference], from window: NSWindow?) {
+        editingPairID = nil
         selections = defaults
         previewText = ""
         previewSize = nil
         typesetting = TypesettingOptions()
         originatingWindow = window
         savedPairSelectionID = nil
+    }
+
+    func begin(pair: FontPair, duplicate: Bool, from window: NSWindow?) {
+        begin(with: Dictionary(uniqueKeysWithValues: pair.references.map { ($0.script, $0.reference) }), from: window)
+        editingPairID = duplicate ? nil : pair.id
+        typesetting = pair.options
     }
 
     func didSave(_ pair: FontPair) {
@@ -88,6 +96,7 @@ struct MixedPairEditorView: View {
                 .safeAreaInset(edge: .bottom, spacing: 0) { partLegend }
         }
         .frame(minWidth: 820, minHeight: 520)
+        .navigationTitle(draft.editingPairID == nil ? String(localized: "New Mixed Pair") : String(localized: "Edit Mixed Pair"))
         .specimenColorScheme(for: settings.previewBackgroundColor)
         // The chosen specimen background paints the whole window, so the rows
         // and the specimen sit on the same canvas the library uses.
@@ -373,11 +382,19 @@ struct MixedPairEditorView: View {
         _ script: MixedScript,
         selection: Binding<FontFamily.ID?>
     ) -> some View {
-        SearchablePopUp(
+        var options = [TypographyPopUp.Option(id: nil, title: script.isRequired ? String(localized: "None") : String(localized: "Automatic"))]
+            + catalog.families(for: script).map { .init(id: $0.id, title: $0.name) }
+        if let familyID = selection.wrappedValue,
+           !options.contains(where: { $0.id == familyID }) {
+            let title = catalog.familyByID[familyID]?.name
+                ?? draft.selection(for: script)?.postScriptName
+                ?? familyID
+            options.insert(.init(id: familyID, title: title), at: 1)
+        }
+        return SearchablePopUp(
             title: String(localized: "\(script.title) font"),
             searchPrompt: String(localized: "Search fonts"),
-            options: [TypographyPopUp.Option(id: nil, title: script.isRequired ? String(localized: "None") : String(localized: "Automatic"))]
-                + catalog.families(for: script).map { .init(id: $0.id, title: $0.name) },
+            options: options,
             selection: selection
         )
         .frame(maxWidth: .infinity)
@@ -553,7 +570,6 @@ struct MixedPairEditorView: View {
                   let face = catalog.face(for: reference)
             else {
                 if script == .japanese || script == .latin { return }
-                references.removeValue(forKey: script)
                 continue
             }
             references[script] = FontFaceReference(
@@ -562,7 +578,13 @@ struct MixedPairEditorView: View {
             )
         }
         let typesetting = draft.typesetting == TypesettingOptions() ? nil : draft.typesetting
-        guard let pair = catalog.addMixedPair(references: references, typesetting: typesetting) else { return }
+        let saved: FontPair?
+        if let id = draft.editingPairID {
+            saved = catalog.updateMixedPair(id: id, references: references, typesetting: typesetting)
+        } else {
+            saved = catalog.addMixedPair(references: references, typesetting: typesetting)
+        }
+        guard let pair = saved else { return }
         draft.didSave(pair)
         dismiss()
     }
@@ -700,9 +722,17 @@ private struct PresetComboBox: View {
     }
 
     func parse(_ text: String) -> Double? {
-        let digits = text.filter { $0.isNumber || $0 == "-" || $0 == "−" || $0 == "." }
-            .replacingOccurrences(of: "−", with: "-")
-        return Double(digits).map { min(max($0, range.lowerBound), range.upperBound) }
+        var stripped = text
+        if let unit { stripped = stripped.replacingOccurrences(of: unit, with: "") }
+        let normalized = stripped.replacingOccurrences(of: "−", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        let parsed = formatter.number(from: normalized)?.doubleValue ?? Double(normalized)
+        guard let parsed, parsed.isFinite else { return nil }
+        return min(max(parsed, range.lowerBound), range.upperBound)
     }
 }
 
@@ -761,5 +791,23 @@ struct WindowCanvas: NSViewRepresentable {
 
     final class Coordinator {
         var lastKey: String?
+    }
+}
+
+/// Both the list and inspector open the existing editor with a saved draft.
+struct EditMixedPairButton: View {
+    let pair: FontPair
+    var duplicate = false
+    @EnvironmentObject private var draft: MixedPairDraft
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button {
+            draft.begin(pair: pair, duplicate: duplicate, from: NSApp.keyWindow)
+            openWindow(id: MixedPairWindow.id)
+        } label: {
+            Label(duplicate ? String(localized: "Duplicate Mixed Pair…") : String(localized: "Edit Mixed Pair…"),
+                  systemImage: duplicate ? "plus.square.on.square" : "pencil")
+        }
     }
 }

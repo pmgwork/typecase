@@ -43,9 +43,8 @@ enum AddFeedback {
         rows[target] = WeakRow(view: row)
     }
 
-    /// Called by a font row in the library as it lays out, so a font added
-    /// from anywhere takes off from its own row. Rows are reused for other
-    /// fonts as the list scrolls, so a row names one family at a time.
+    /// Registers a library selection ID for Quick Look and sidebar feedback.
+    /// Rows are reused as the list scrolls, so each view names one ID at a time.
     static func registerSource(_ row: NSView, for familyID: FontFamily.ID) {
         let key = ObjectIdentifier(row)
         if let previous = sourceOfRow[key], previous != familyID, sources[previous]?.view === row {
@@ -53,6 +52,15 @@ enum AddFeedback {
         }
         sourceOfRow[key] = familyID
         sources[familyID] = WeakRow(view: row)
+    }
+
+    /// The identified library row's visible content in the originating window.
+    static func screenFrame(ofRowFor rowID: String, in window: NSWindow?) -> NSRect? {
+        guard let window, let row = sources[rowID]?.view, row.window === window,
+              sourceOfRow[ObjectIdentifier(row)] == rowID else { return nil }
+        let visible = row.bounds.intersection(row.visibleRect)
+        guard !visible.isEmpty else { return nil }
+        return window.convertToScreen(row.convert(visible, to: nil))
     }
 
     /// Where the chip takes off: the middle of the first added font's row
@@ -68,6 +76,28 @@ enum AddFeedback {
             return NSPoint(x: frame.midX, y: frame.midY)
         }
         return NSEvent.mouseLocation
+    }
+
+    /// Draws the dragged card into `target`'s row the moment it is dropped
+    /// there: the card shrinks from under the pointer into the row's icon,
+    /// and the row acknowledges it as it lands. This starts before the
+    /// dropped fonts are read, so release and response read as one gesture.
+    static func absorbDrop(into target: SidebarAddTarget) {
+        guard let drag = FontRowDragImage.lastDrag,
+              let row = rows[target]?.view, let window = row.window, row.visibleRect.height > 0 else {
+            NotificationCenter.default.post(name: .sidebarAddArrived, object: target)
+            return
+        }
+        let pointer = NSEvent.mouseLocation
+        // Where AppKit drew the card: its top-left corner offset from the pointer.
+        let card = NSRect(
+            x: pointer.x + drag.offset.x,
+            y: pointer.y - drag.offset.y - drag.image.size.height,
+            width: drag.image.size.width,
+            height: drag.image.size.height
+        )
+        let rowOnScreen = window.convertToScreen(row.convert(row.bounds, to: nil))
+        overlay(for: window).absorb(image: drag.image, from: card, into: rowOnScreen, target: target)
     }
 
     /// Plays the feedback for families just added to `target`. Without a
@@ -96,6 +126,21 @@ enum AddFeedback {
         if let overlay = overlays[key], overlay.parent === window { return overlay }
         let overlay = Overlay(parent: window)
         overlays[key] = overlay
+        overlay.closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak overlay] _ in
+            MainActor.assumeIsolated {
+                if let observer = overlay?.closeObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    overlay?.closeObserver = nil
+                }
+                if overlays[key] === overlay {
+                    overlays.removeValue(forKey: key)
+                }
+            }
+        }
         return overlay
     }
 
@@ -104,6 +149,7 @@ enum AddFeedback {
     @MainActor
     private final class Overlay {
         weak var parent: NSWindow?
+        var closeObserver: (any NSObjectProtocol)?
         let panel: NSPanel
         let model = AddFeedbackModel()
 
@@ -129,12 +175,7 @@ enum AddFeedback {
 
         func play(items: [Item], title: String, from start: NSPoint, to row: NSRect, target: SidebarAddTarget) {
             guard let parent else { return }
-            panel.setFrame(parent.frame, display: false)
-            panel.appearance = parent.effectiveAppearance
-            if panel.parent == nil {
-                parent.addChildWindow(panel, ordered: .above)
-            }
-            panel.orderFront(nil)
+            show(over: parent)
 
             // SwiftUI in the panel measures from its top-left corner.
             let frame = panel.frame
@@ -150,6 +191,33 @@ enum AddFeedback {
                 row: rowRect,
                 target: target
             )
+        }
+
+        func absorb(image: NSImage, from card: NSRect, into row: NSRect, target: SidebarAddTarget) {
+            guard let parent else { return }
+            show(over: parent)
+            model.absorb = AddFeedbackModel.Absorb(
+                image: image,
+                card: local(card),
+                landing: local(NSRect(x: row.minX + 20, y: row.midY, width: 0, height: 0)).origin,
+                target: target
+            )
+        }
+
+        private func show(over parent: NSWindow) {
+            panel.setFrame(parent.frame, display: false)
+            panel.appearance = parent.effectiveAppearance
+            if panel.parent == nil {
+                parent.addChildWindow(panel, ordered: .above)
+            }
+            panel.orderFront(nil)
+        }
+
+        /// A screen rectangle in the panel's SwiftUI space, measured from its
+        /// top-left corner.
+        private func local(_ rect: NSRect) -> CGRect {
+            let frame = panel.frame
+            return CGRect(x: rect.minX - frame.minX, y: frame.maxY - rect.maxY, width: rect.width, height: rect.height)
         }
 
         private func hide() {
@@ -171,13 +239,31 @@ final class AddFeedbackModel {
         let target: SidebarAddTarget
     }
 
+    /// A dropped card being drawn into its row.
+    struct Absorb: Identifiable {
+        let id = UUID()
+        let image: NSImage
+        /// The card's frame where the drag left it.
+        let card: CGRect
+        /// The row's icon.
+        let landing: CGPoint
+        let target: SidebarAddTarget
+    }
+
     var event: Event?
+    var absorb: Absorb?
     @ObservationIgnored var onFinish: () -> Void = {}
 
     func finish(_ id: UUID) {
         guard event?.id == id else { return }
         event = nil
-        onFinish()
+        if absorb == nil { onFinish() }
+    }
+
+    func finishAbsorb(_ id: UUID) {
+        guard absorb?.id == id else { return }
+        absorb = nil
+        if event == nil { onFinish() }
     }
 }
 
@@ -189,6 +275,10 @@ private struct AddFeedbackView: View {
             if let event = model.event {
                 AddFeedbackEventView(event: event, finish: { model.finish(event.id) })
                     .id(event.id)
+            }
+            if let absorb = model.absorb {
+                AbsorbView(absorb: absorb, finish: { model.finishAbsorb(absorb.id) })
+                    .id(absorb.id)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -366,6 +456,33 @@ private struct AddFeedbackEventView: View {
     }
 }
 
+/// The dropped card, shrinking from where the drag left it into the row's
+/// icon as if drawn in, speeding up as it goes.
+private struct AbsorbView: View {
+    let absorb: AddFeedbackModel.Absorb
+    let finish: () -> Void
+    @State private var drawnIn = false
+
+    static let duration = 0.26
+
+    var body: some View {
+        Image(nsImage: absorb.image)
+            .resizable()
+            .frame(width: absorb.card.width, height: absorb.card.height)
+            .scaleEffect(drawnIn ? 0.06 : 1)
+            .opacity(drawnIn ? 0 : 1)
+            .position(drawnIn ? absorb.landing : CGPoint(x: absorb.card.midX, y: absorb.card.midY))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .task {
+                withAnimation(.timingCurve(0.5, 0, 0.9, 0.6, duration: Self.duration)) { drawnIn = true }
+                try? await Task.sleep(for: .seconds(Self.duration * 0.85))
+                NotificationCenter.default.post(name: .sidebarAddArrived, object: absorb.target)
+                try? await Task.sleep(for: .seconds(Self.duration * 0.2))
+                finish()
+            }
+    }
+}
+
 extension SidebarAddTarget {
     /// The heading of the panel that opens from the row.
     @MainActor
@@ -455,24 +572,24 @@ private struct ArcFlight: ViewModifier, Animatable {
     }
 }
 
-/// Registers the library row's content as the place a font takes off from
-/// when it is added to the sidebar.
+/// Registers family, style, and mixed-font rows for Quick Look's zoom.
+/// Family rows also supply the departure point for sidebar feedback.
 struct AddFeedbackSource: NSViewRepresentable {
-    let familyID: FontFamily.ID
+    let rowID: FontFamily.ID
 
     func makeNSView(context: Context) -> Probe {
         let probe = Probe()
-        probe.familyID = familyID
+        probe.rowID = rowID
         return probe
     }
 
     func updateNSView(_ probe: Probe, context: Context) {
-        probe.familyID = familyID
+        probe.rowID = rowID
         probe.register()
     }
 
     final class Probe: NSView {
-        var familyID: FontFamily.ID?
+        var rowID: FontFamily.ID?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -482,8 +599,8 @@ struct AddFeedbackSource: NSViewRepresentable {
         // The probe itself fills the row's content. The table row view is
         // not used: it reaches under the sidebar, so its edge is hidden.
         func register() {
-            guard let familyID, window != nil else { return }
-            AddFeedback.registerSource(self, for: familyID)
+            guard let rowID, window != nil else { return }
+            AddFeedback.registerSource(self, for: rowID)
         }
     }
 }

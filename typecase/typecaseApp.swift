@@ -36,6 +36,9 @@ struct typecaseApp: App {
         }
         .defaultSize(width: 1280, height: 760)
         .windowResizability(.contentMinSize)
+        // The library draws its own chrome: the sidebar on the window's
+        // background and the controls inside the library's panel.
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button(String(localized: "Check for Updates…")) {
@@ -45,6 +48,9 @@ struct typecaseApp: App {
             }
             CommandGroup(after: .newItem) {
                 AddFontFolderCommand(catalog: catalog, settings: settings)
+            }
+            CommandGroup(replacing: .sidebar) {
+                SidebarCommand()
             }
             CommandGroup(after: .sidebar) {
                 Button(String(localized: "Refresh Font Library")) {
@@ -86,8 +92,8 @@ private struct AddFontFolderCommand: View {
                 NotificationCenter.default.post(name: .addFontFolder, object: nil)
             } else {
                 catalog.addFolder { url in
-                    // A new window restores the remembered destination.
-                    settings.remember(location: .folder(url))
+                    // A new window opens on the folder without clobbering the saved location.
+                    settings.setPendingLocation(.folder(url))
                     openWindow(id: LibraryWindows.id)
                 }
             }

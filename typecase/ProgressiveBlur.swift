@@ -4,6 +4,8 @@ import SwiftUI
 nonisolated enum ProgressiveBlurEdge: Sendable {
     /// The window's top edge: content passing under the toolbar blurs.
     case window
+    /// The library panel's top edge: rows passing behind its controls blur.
+    case libraryList
     /// The top edge of the enclosing scroll view.
     case scrollView
 }
@@ -24,12 +26,13 @@ extension View {
         visualEffect { content, proxy in
             let top = switch edge {
             case .window: proxy.frame(in: .global).minY
+            case .libraryList: proxy.frame(in: .global).minY - ProgressiveBlur.listTop
             case .scrollView: proxy.frame(in: .scrollView).minY
             }
             return content.layerEffect(
                 ShaderLibrary.progressiveBlur(.float(top), .float(height), .float(radius)),
                 maxSampleOffset: CGSize(width: radius, height: radius),
-                isEnabled: isEnabled && top < height
+                isEnabled: isEnabled && top < height && top + proxy.size.height + radius > 0
             )
         }
     }
@@ -39,4 +42,11 @@ enum ProgressiveBlur {
     /// The band under a window toolbar: strongest behind the toolbar, then
     /// fading out over about as much again below it.
     static let toolbarHeight: CGFloat = 96
+
+    /// Blur only behind the control band: strongest at the panel's top,
+    /// fading to zero at the controls' lower edge.
+    static var listBand: CGFloat { LibraryPanel.headerHeight }
+
+    /// The list viewport reaches the panel's top, measured from the window.
+    static var listTop: CGFloat { LibraryPanel.margin }
 }

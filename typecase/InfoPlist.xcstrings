@@ -1,0 +1,40 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "NSAppleEventsUsageDescription": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TypeCase registers and updates your composite fonts in Illustrator and InDesign."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TypeCaseで作成した合成フォントをIllustratorとInDesignに登録・更新します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TypeCase에서 만든 합성 글꼴을 Illustrator와 InDesign에 등록하고 업데이트합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TypeCase 会在 Illustrator 和 InDesign 中注册和更新您的复合字体。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TypeCase 會在 Illustrator 和 InDesign 中註冊及更新您的複合字型。"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

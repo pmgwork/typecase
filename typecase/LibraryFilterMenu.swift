@@ -12,13 +12,15 @@ struct LibraryFilterMenu: NSViewRepresentable {
     func makeNSView(context: Context) -> NSPopUpButton {
         let button = NSPopUpButton(frame: .zero, pullsDown: true)
         button.bezelStyle = .texturedRounded
+        // The search capsule supplies the background and border.
+        button.isBordered = false
         button.imagePosition = .imageOnly
         (button.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
         return button
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
-        CGSize(width: 36, height: 28)
+        CGSize(width: 36, height: 36)
     }
 
     func updateNSView(_ button: NSPopUpButton, context: Context) {
@@ -38,7 +40,10 @@ struct LibraryFilterMenu: NSViewRepresentable {
             let menu = NSMenu()
             menu.autoenablesItems = false
             let title = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-            let symbol = NSImage(systemSymbolName: "line.3.horizontal.decrease.circle",
+            let isFiltering = viewState.category != nil || viewState.activationFilter != .all
+            let symbol = NSImage(systemSymbolName: isFiltering
+                                 ? "line.3.horizontal.decrease.circle.fill"
+                                 : "line.3.horizontal.decrease.circle",
                                  accessibilityDescription: String(localized: "Filter"))
             // A native pop-up button ignores SwiftUI's foreground style, so the
             // specimen text color is drawn into the symbol, as the other
@@ -118,7 +123,7 @@ struct LibraryFilterMenu: NSViewRepresentable {
             case .sansSerif, .symbols, .unclassified:
                 // Symbol-only fonts cannot spell the category's name legibly.
                 return .systemFont(ofSize: size)
-            case .serif:
+            case .serif, .antique:
                 return NSFont(name: "Georgia", size: size) ?? .systemFont(ofSize: size)
             case .monospaced:
                 return .monospacedSystemFont(ofSize: size, weight: .regular)

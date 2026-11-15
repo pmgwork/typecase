@@ -32,9 +32,15 @@ final class QuickLookController {
     /// The zoom on screen now. Opening and closing again before it lands
     /// replaces it, starting the new zoom from where the card is.
     private var activePeek: ActivePeek?
+    private var selection: Set<String> = []
+    /// The row selected last, which the page shows and grows out of.
+    private var focusedID: String?
+    /// A list supplies its own source when several panes show the same font.
+    var sourceRowFrame: (@MainActor () -> NSRect?)?
 
     private struct ActivePeek {
         let window: NSWindow
+        let selection: Set<String>
         let state: PeekState
         /// The panel's frame the card travels to or from, on screen.
         let frame: NSRect
@@ -58,7 +64,10 @@ final class QuickLookController {
     /// returns to instead of the selected row.
     func show(catalog: FontCatalog, viewState: LibraryViewState, settings: AppSettings,
               glyphs: Bool = false, from origin: CGRect? = nil) {
+        selection = viewState.selection
+        focusedID = viewState.focusedSelectionID
         if let panel {
+            cancelPendingGlyphLoad()
             if glyphs && !chrome.showsGlyphs {
                 withAnimation(.easeOut(duration: 0.15)) { chrome.showsGlyphs = true }
                 settleKeyboard()
@@ -69,15 +78,27 @@ final class QuickLookController {
         let library = NSApp.keyWindow
         // The zoom grows out of a picture of the page; the glyph page is read
         // first, so the picture is the grid rather than an empty page.
-        if glyphs, !isLoadingGlyphs,
-           let entries = Optional(viewState.selectedComparisonFaces(catalog: catalog)), entries.count == 1,
-           let face = entries[0].face ?? entries[0].family.previewFace,
+        if glyphs,
+           let focused = viewState.focusedFace(catalog: catalog),
+           let face = focused.face ?? focused.family.previewFace,
            chrome.glyphInventories[face.id] == nil {
-            isLoadingGlyphs = true
-            Task { [weak self] in
+            if glyphLoadTask != nil, pendingGlyphFaceID == face.id {
+                return
+            }
+            cancelPendingGlyphLoad()
+            pendingGlyphFaceID = face.id
+            preparingViewState = viewState
+            viewState.isPreparingQuickLook = true
+            let expectedFocus = viewState.focusedSelectionID
+            glyphLoadTask = Task { [weak self] in
                 let inventory = await catalog.glyphInventory(for: face)
-                guard let self else { return }
-                self.isLoadingGlyphs = false
+                guard let self, !Task.isCancelled else { return }
+                viewState.isPreparingQuickLook = false
+                self.glyphLoadTask = nil
+                self.pendingGlyphFaceID = nil
+                self.preparingViewState = nil
+                guard self.panel == nil,
+                      viewState.focusedSelectionID == expectedFocus else { return }
                 self.chrome.store(inventory, for: face.id)
                 self.chrome.tabInventory = inventory
                 self.present(catalog: catalog, viewState: viewState, settings: settings,
@@ -85,12 +106,23 @@ final class QuickLookController {
             }
             return
         }
+        cancelPendingGlyphLoad()
         present(catalog: catalog, viewState: viewState, settings: settings,
                 glyphs: glyphs, library: library, origin: origin)
     }
 
     /// A glyph page being read before the panel opens on it.
-    private var isLoadingGlyphs = false
+    private var glyphLoadTask: Task<Void, Never>?
+    private var pendingGlyphFaceID: FontFace.ID?
+    private weak var preparingViewState: LibraryViewState?
+
+    private func cancelPendingGlyphLoad() {
+        glyphLoadTask?.cancel()
+        glyphLoadTask = nil
+        pendingGlyphFaceID = nil
+        preparingViewState?.isPreparingQuickLook = false
+        preparingViewState = nil
+    }
 
     private func present(catalog: FontCatalog, viewState: LibraryViewState, settings: AppSettings,
                          glyphs: Bool, library: NSWindow?, origin: CGRect?) {
@@ -107,8 +139,7 @@ final class QuickLookController {
         )
         // A borderless panel draws no frame, so the content clips itself to
         // the rounded shape and the shadow follows it.
-        let hosting = NSHostingView(rootView: QuickLookView(catalog: catalog, viewState: viewState, controller: self,
-                                                            previewSize: settings.previewSize)
+        let hosting = NSHostingView(rootView: QuickLookView(catalog: catalog, viewState: viewState, controller: self)
             .environment(settings)
             .environment(chrome)
             // The panel rarely holds the keyboard (it is left with the list),
@@ -136,27 +167,25 @@ final class QuickLookController {
         panel.orderFront(nil)
         let target = panel.frame
         let source = cardSource(for: target)
-        if reverse(to: target, source: source, appearing: true, completion: { [chrome, self] in
+        if reverse(to: target, source: source, appearing: true, completion: { [chrome] in
             panel.alphaValue = 1
             chrome.controlsShown = true
-            self.settleKeyboard()
         }) {
             return
         }
         guard let image = snapshot(of: panel) else {
             panel.alphaValue = 1
             chrome.controlsShown = true
-            self.settleKeyboard()
             return
         }
-        peek(image, frame: target, source: source, appearing: true) { [chrome, self] in
+        peek(image, frame: target, source: source, appearing: true) { [chrome] in
             panel.alphaValue = 1
             chrome.controlsShown = true
-            self.settleKeyboard()
         }
     }
 
     func close() {
+        cancelPendingGlyphLoad()
         guard let panel else { return }
         self.panel = nil
         let frame = panel.frame
@@ -197,7 +226,7 @@ final class QuickLookController {
     /// selected row and centred on it. A card as wide as the row would only
     /// stretch vertically; this one grows both ways, as a peek from a link.
     private func cardSource(for frame: NSRect) -> NSRect {
-        guard let row = origin ?? Self.selectedRowFrame(in: library) else { return Self.scaled(frame, by: 0.3) }
+        guard let row = origin ?? focusedRowFrame else { return Self.scaled(frame, by: 0.3) }
         let height = min(row.height * PeekTuning.current.sourceScale, frame.height)
         let width = min(height * frame.width / frame.height, frame.width)
         return NSRect(x: row.midX - width / 2, y: row.midY - height / 2, width: width, height: height)
@@ -214,28 +243,19 @@ final class QuickLookController {
     }
 
     /// The selection moved: the panel now returns to the selected row.
-    func forgetOrigin() {
+    func selectionChanged(to selection: Set<String>, focused: String?) {
+        self.selection = selection
+        focusedID = focused
         origin = nil
     }
 
-    /// The first selected row of the library's font list, on screen, or
-    /// `nil` when it is scrolled out of view.
-    private static func selectedRowFrame(in window: NSWindow?) -> NSRect? {
-        guard let window, let content = window.contentView else { return nil }
-        var tables: [NSTableView] = []
-        var pending: [NSView] = [content]
-        while let view = pending.popLast() {
-            if let table = view as? NSTableView, table.selectedRow >= 0 { tables.append(table) }
-            pending.append(contentsOf: view.subviews)
-        }
-        // The list has the keyboard while Quick Look is open; the sidebar's
-        // table is narrower if neither does.
-        let table = tables.first { window.firstResponder === $0 }
-            ?? tables.max { $0.visibleRect.width < $1.visibleRect.width }
-        guard let table, let row = table.selectedRowIndexes.first else { return nil }
-        let rect = table.rect(ofRow: row).intersection(table.visibleRect)
-        guard !rect.isEmpty else { return nil }
-        return window.convertToScreen(table.convert(rect, to: nil))
+    /// Resolve the exact selection ID, including style and mixed-font rows,
+    /// in the window that opened this panel. Other selected rows and sidebar
+    /// tables cannot substitute for a row that has scrolled out of view.
+    private var focusedRowFrame: NSRect? {
+        if let sourceRowFrame { return sourceRowFrame() }
+        guard let focusedID else { return nil }
+        return AddFeedback.screenFrame(ofRowFor: focusedID, in: library)
     }
 
     /// Pops a picture of the panel out of the selected row, or back into
@@ -263,7 +283,7 @@ final class QuickLookController {
 
         let previous = activePeek
         let state = PeekState(motion: motion)
-        let peek = ActivePeek(window: window, state: state, frame: frame, bounds: bounds)
+        let peek = ActivePeek(window: window, selection: selection, state: state, frame: frame, bounds: bounds)
         state.completion = handOver(peek, then: completion)
         activePeek = peek
         window.contentView = NSHostingView(rootView: PeekView(image: card, state: state, reduceMotion: reduceMotion))
@@ -279,7 +299,7 @@ final class QuickLookController {
     /// a zoom to turn around.
     private func reverse(to frame: NSRect, source: NSRect, appearing: Bool,
                          completion: @escaping () -> Void) -> Bool {
-        guard let active = activePeek, !active.state.finished,
+        guard let active = activePeek, active.selection == selection, !active.state.finished,
               active.state.motion.appearing != appearing,
               active.frame == frame, active.bounds.contains(source),
               let start = active.state.start else { return false }
@@ -338,20 +358,14 @@ final class QuickLookController {
         library?.makeKey()
     }
 
-    /// A text field put on screen takes the keyboard by itself, which would
-    /// make the panel key and keep Space and the arrow keys from the list.
-    /// The bar's fields appear once the panel lands and when the page
-    /// switches; each time, the field gives the keyboard back. Typing still
-    /// starts with a click in the field.
+    /// The page switched under a field being typed in: the field leaves, so
+    /// the keyboard goes back to the list rather than staying with nothing in
+    /// the panel. (A field never takes the keyboard by itself; see
+    /// `QuickLookPanel.makeFirstResponder`.)
     func settleKeyboard() {
-        // After SwiftUI has put the field in and it has taken the keyboard.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, let panel = self.panel else { return }
-            if panel.firstResponder is NSText || panel.firstResponder is NSTextField {
-                panel.makeFirstResponder(nil)
-            }
-            if panel.isKeyWindow { self.returnKeyboard() }
-        }
+        guard let panel, panel.isKeyWindow else { return }
+        panel.makeFirstResponder(nil)
+        returnKeyboard()
     }
 }
 
@@ -716,6 +730,30 @@ private final class QuickLookPanel: NSPanel {
     /// Only the bar's text fields take the keyboard (`becomesKeyOnlyIfNeeded`);
     /// committing or cancelling them hands it back to the list.
     override var canBecomeKey: Bool { true }
+
+    /// A text field put on screen asks for the keyboard by itself (AppKit and
+    /// SwiftUI both give a window's first field focus), which would make the
+    /// panel key and keep Space and the arrow keys from the list. A field
+    /// gets it only for a click in the panel, or a key such as Tab while the
+    /// panel already has the keyboard.
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        if responder is NSText || responder is NSTextField, !isUserAction {
+            return false
+        }
+        return super.makeFirstResponder(responder)
+    }
+
+    private var isUserAction: Bool {
+        guard let event = NSApp.currentEvent else { return false }
+        switch event.type {
+        case .leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .otherMouseDown:
+            return event.window === self
+        case .keyDown:
+            return isKeyWindow
+        default:
+            return false
+        }
+    }
 }
 
 /// The panel's content: the selected font's specimen page (or, with several
@@ -733,13 +771,9 @@ private struct QuickLookView: View {
     /// The style chosen in the bar for a selected family row. It belongs to
     /// the panel, not the library, and resets when the selection moves.
     @State private var chosenFaceID: FontFace.ID?
-    /// The same choice for each family row of a comparison, by row.
-    @State private var chosenComparisonFaceIDs: [String: FontFace.ID] = [:]
-    /// The panel's own sample text and comparison size: they start from the
-    /// library's but never write back. The single
-    /// page keeps its fixed sizes.
+    /// The panel's own sample text: it starts from the library's but never
+    /// writes back.
     @State private var sampleText: String
-    @State private var comparisonSize: Double
     @FocusState private var sampleTextFocused: Bool
     /// The glyph page's group tab, kept across fonts like `showsGlyphs`.
     @State private var glyphBlock: GlyphBlock = .all
@@ -749,27 +783,27 @@ private struct QuickLookView: View {
     /// The glyph shown in the detail column beside the grid.
     @State private var glyphSelection: UInt32?
 
-    init(catalog: FontCatalog, viewState: LibraryViewState, controller: QuickLookController, previewSize: Double) {
+    init(catalog: FontCatalog, viewState: LibraryViewState, controller: QuickLookController) {
         self.catalog = catalog
         self.viewState = viewState
         self.controller = controller
         _sampleText = State(initialValue: viewState.previewText)
-        _comparisonSize = State(initialValue: previewSize)
     }
 
     var body: some View {
-        // In list order: a family shows its preview style, and a style row
-        // shows its own face. One row gets the specimen page; several are
-        // set one under another to compare.
-        let entries = viewState.selectedComparisonFaces(catalog: catalog)
-        let selected = entries.first
+        // A family shows its preview style, and a style row its own face.
+        // The row selected last: with several selected, Quick Look shows the
+        // one the user went to, and the comparison panel shows them together.
+        let focused = viewState.focusedSelection
+        let mixes = catalog.mixedPair(for: focused).map { [$0] } ?? []
+        let selected = mixes.isEmpty ? viewState.focusedFace(catalog: catalog) : nil
         let family = selected?.family
         let face = selected?.face
             ?? family?.faces.first { $0.id == chosenFaceID }
             ?? family?.previewFace
         Group {
-            if entries.count > 1 {
-                comparison(entries)
+            if !mixes.isEmpty {
+                mixedPage(mixes)
             } else if let family, let face {
                 Group {
                     if chrome.showsGlyphs {
@@ -841,152 +875,118 @@ private struct QuickLookView: View {
         // library window, instead of white and the system accent.
         .specimenInk(for: settings.previewTextColor)
         .onChange(of: viewState.selection) {
-            controller.forgetOrigin()
+            controller.selectionChanged(to: viewState.selection, focused: viewState.focusedSelectionID)
             glyphSelection = nil
             chosenFaceID = nil
-            chosenComparisonFaceIDs = [:]
+        }
+        .onChange(of: viewState.focusedSelectionID) {
+            controller.selectionChanged(to: viewState.selection, focused: viewState.focusedSelectionID)
+            glyphSelection = nil
+            chosenFaceID = nil
         }
     }
 
-    // MARK: - Comparison
+    // MARK: - Mixed fonts
 
-    /// Several selected rows: each one's text set large, one under another,
-    /// so they can be compared at a glance.
-    private func comparison(_ entries: [(family: FontFamily, face: FontFace?)]) -> some View {
-        let rows = entries.map { entry in
-            let key = Self.comparisonKey(family: entry.family, face: entry.face)
-            let face = entry.face
-                ?? entry.family.faces.first { $0.id == chosenComparisonFaceIDs[key] }
-                ?? entry.family.previewFace
-            return (key: key, family: entry.family, face: face, choosesStyle: entry.face == nil)
-        }
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.element.key) { index, row in
-                    if index > 0 {
-                        Rectangle()
-                            .fill(textColor.opacity(0.12))
-                            .frame(height: 1)
-                    }
-                    if let face = row.face {
-                        comparisonRow(key: row.key, family: row.family, face: face, choosesStyle: row.choosesStyle)
+    private func mixedPage(_ pairs: [FontPair]) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 32) {
+                ForEach(pairs) { pair in
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text(mixedPairName(pair))
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(textColor)
+                        ForEach(pair.references, id: \.script) { entry in
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(entry.script.title).foregroundStyle(textColor.opacity(0.5))
+                                Text(mixedFaceName(entry.reference)).foregroundStyle(textColor.opacity(0.7))
+                            }
+                            .font(.callout)
+                        }
+                        if pair.references.contains(where: { !catalog.canResolve($0.reference) }) {
+                            Label(String(localized: "One of the fonts is no longer in the library."), systemImage: "exclamationmark.triangle")
+                                .font(.callout)
+                                .foregroundStyle(textColor.opacity(0.6))
+                        }
+                        mixedSpecimen(pair)
                     }
                 }
             }
-            // Below the bar.
-            .padding(.horizontal, 28)
-            .padding(.top, Self.barHeight)
-            .padding(.bottom, 12)
+            .padding(.horizontal, 56)
+            .padding(.top, Self.barHeight + 32)
+            .padding(.bottom, 56)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .progressiveTopBlur(from: .scrollView, height: Self.blurHeight)
         }
         .scrollEdgeEffectHidden(true, for: .top)
         .overlay(alignment: .top) {
-            LinearGradient(
-                colors: [canvasColor.opacity(0.55), canvasColor.opacity(0)],
-                startPoint: .top, endPoint: .bottom
-            )
-            .frame(height: Self.blurHeight)
-            .allowsHitTesting(false)
+            LinearGradient(colors: [canvasColor.opacity(0.55), canvasColor.opacity(0)],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: Self.blurHeight)
+                .allowsHitTesting(false)
         }
         .overlay(alignment: .top) {
-            comparisonBar(count: rows.count)
+            HStack(spacing: 10) {
+                barButton(String(localized: "Close"), systemImage: "xmark", order: 0) { controller.close() }
+                barButton(fillsScreen ? String(localized: "Restore Size") : String(localized: "Fill Screen"),
+                          systemImage: fillsScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                          order: 1) {
+                    controller.toggleFillScreen()
+                    fillsScreen = controller.fillsScreen
+                }
+                Text(pairs.count == 1 ? mixedPairName(pairs[0]) : String(localized: "Mixed Fonts"))
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(textColor.opacity(0.6))
+                    .lineLimit(1)
+                    .padding(.leading, 6)
+                Spacer(minLength: 8)
+                fieldCapsule { sampleTextContent }.popInField(chrome.controlsShown, order: 2)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
         }
     }
 
-    private static func comparisonKey(family: FontFamily, face: FontFace?) -> String {
-        face.map { StyleSelectionID.make(familyID: family.id, face: $0) } ?? family.id
-    }
-
-    /// One compared font: the name and style small above the specimen, in
-    /// the comparison's size.
-    private func comparisonRow(key: String, family: FontFamily, face: FontFace, choosesStyle: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // Centered: a Menu reports no text baseline.
-            HStack(alignment: .center, spacing: 2) {
-                Text(family.name)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(textColor.opacity(0.75))
-                    .lineLimit(1)
-                if choosesStyle && family.faces.count > 1 {
-                    comparisonStyleMenu(family: family, face: face) { chosenComparisonFaceIDs[key] = $0 }
-                } else {
-                    ComparisonStyleLabel(style: face.styleName, inkColor: textColor, showsChevron: false)
-                }
-            }
-            FontPreviewText(
-                text: settings.effectivePreviewText(for: family, entered: sampleText),
-                postScriptName: face.postScriptName,
-                fileURL: face.fileURL,
-                size: comparisonSize,
-                lines: 2,
-                variations: settings.variationValues(for: face),
-                textColor: textColor,
-                fixedHeight: false,
-                fillsWidth: true
+    private func mixedSpecimen(_ pair: FontPair) -> some View {
+        let fonts = pair.references.reduce(into: [MixedScript: PreviewFaceSpec]()) { result, entry in
+            let face = catalog.face(for: entry.reference)
+            let name = face?.postScriptName ?? entry.reference.postScriptName
+            result[entry.script] = PreviewFaceSpec(
+                postScriptName: name,
+                fileURL: face?.fileURL,
+                variations: settings.variationValues(for: name),
+                features: pair.options.features(for: entry.script)
             )
         }
-        .padding(.vertical, 18)
-    }
-
-    private func comparisonStyleMenu(family: FontFamily, face: FontFace,
-                                     choose: @escaping (FontFace.ID) -> Void) -> some View {
-        let faces = family.faces.sorted {
-            $0.weight != $1.weight
-                ? $0.weight < $1.weight
-                : $0.styleName.localizedStandardCompare($1.styleName) == .orderedAscending
-        }
-        return Menu {
-            ForEach(faces) { option in
-                Toggle(isOn: Binding(
-                    get: { option.id == face.id },
-                    set: { if $0 { choose(option.id) } }
-                )) {
-                    Text(option.styleName)
+        let text = settings.effectiveMixedText(entered: sampleText)
+        return VStack(alignment: .leading, spacing: 32) {
+            MixedFontPreview(text: text, size: SpecimenPage.specimenSize, fonts: fonts,
+                             typesetting: pair.options, textColor: textColor)
+                .fixedSize(horizontal: false, vertical: true)
+            Rectangle().fill(textColor.opacity(0.15)).frame(height: 1)
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(SpecimenPage.waterfallSizes, id: \.self) { size in
+                    HStack(alignment: .firstTextBaseline, spacing: 16) {
+                        Text(verbatim: "\(Int(size))")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(textColor.opacity(0.5))
+                            .frame(width: 24, alignment: .trailing)
+                        MixedFontPreview(text: text, size: size, lines: 1, fonts: fonts,
+                                         typesetting: pair.options, textColor: textColor)
+                    }
                 }
             }
-        } label: {
-            ComparisonStyleLabel(style: face.styleName, inkColor: textColor, showsChevron: true)
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help(String(localized: "Style"))
-        .accessibilityLabel(String(localized: "Style"))
     }
 
-    /// The comparison's bar, with the number of fonts for a title. It has no
-    /// Show in Finder: a comparison is for looking, and the files are a
-    /// single font's concern.
-    private func comparisonBar(count: Int) -> some View {
-        HStack(spacing: 10) {
-            barButton(String(localized: "Close"), systemImage: "xmark", order: 0) {
-                controller.close()
-            }
-            barButton(
-                fillsScreen ? String(localized: "Restore Size") : String(localized: "Fill Screen"),
-                systemImage: fillsScreen
-                    ? "arrow.down.right.and.arrow.up.left"
-                    : "arrow.up.left.and.arrow.down.right",
-                order: 1
-            ) {
-                controller.toggleFillScreen()
-                fillsScreen = controller.fillsScreen
-            }
+    private func mixedPairName(_ pair: FontPair) -> String {
+        FontPair.defaultName(japanese: mixedFaceName(pair.japanese), latin: mixedFaceName(pair.latin))
+    }
 
-            Text(String(localized: "\(count) fonts"))
-                .lineLimit(1)
-                .font(.callout.weight(.medium))
-                .foregroundStyle(textColor.opacity(0.6))
-                .padding(.leading, 6)
-
-            Spacer(minLength: 8)
-
-            specimenControls(size: $comparisonSize)
-
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
+    private func mixedFaceName(_ reference: FontFaceReference) -> String {
+        guard let family = catalog.familyByID[reference.familyID] else { return reference.postScriptName }
+        guard let face = catalog.face(for: reference) else { return family.name }
+        return "\(family.name) \(face.styleName)"
     }
 
     private var textColor: Color {
@@ -1004,18 +1004,6 @@ private struct QuickLookView: View {
     /// How far down the progressive blur reaches: through the bar, then
     /// fading out below it.
     static let blurHeight: CGFloat = 92
-
-    /// The sample text, and for a comparison the size, as in the comparison
-    /// sheet's header. Return or Escape in the field hands the keyboard back
-    /// to the list.
-    private func specimenControls(size: Binding<Double>) -> some View {
-        HStack(spacing: 10) {
-            fieldCapsule { sampleTextContent }
-                .popInField(chrome.controlsShown, order: 2)
-            PreviewSizeControl(size: size)
-                .popInField(chrome.controlsShown, order: 3)
-        }
-    }
 
     /// The single page's field: the sample text over the specimen, the
     /// search over the glyphs. One capsule in one place for both, so the
@@ -1370,3 +1358,4 @@ private struct QuickLookStyleLabel: View {
         .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
+
