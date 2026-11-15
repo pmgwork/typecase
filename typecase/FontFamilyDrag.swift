@@ -4,23 +4,6 @@ import ObjectiveC
 import SwiftUI
 import UniformTypeIdentifiers
 
-extension UTType {
-    /// Font families dragged from the library. Declared in Info.plist; only
-    /// TypeCase reads it, so other apps fall back to the rows' plain-text names.
-    nonisolated static let typeCaseFontFamily = UTType(exportedAs: "pmgwork.typecase.font-family")
-}
-
-/// The part of a font drag that the sidebar's Favorites, Quick Collection and
-/// tag rows accept. One drag carries every selected family, so a single item
-/// stands for the whole selection.
-nonisolated struct FontFamilyDrag: Codable, Hashable, Sendable, Transferable {
-    let familyIDs: [FontFamily.ID]
-
-    static var transferRepresentation: some TransferRepresentation {
-        CodableRepresentation(contentType: .typeCaseFontFamily)
-    }
-}
-
 /// What follows the pointer while font rows are dragged: a small copy of the
 /// row the drag started on, its name over its specimen in the list's colors.
 /// More than one font stacks a second card behind it and shows the count.
@@ -100,6 +83,10 @@ enum FontRowDragImage {
     private static var pending: [Pending] = []
     private static var isInstalled = false
 
+    /// The card of the latest font drag, and where its top-left corner sits
+    /// from the pointer (x right, y down), so a drop can carry it on.
+    private(set) static var lastDrag: (image: NSImage, offset: CGPoint)?
+
     /// Called as each dragged row's item is made, in row order.
     static func record(_ makeCard: @escaping (Int) -> FontDragPreview) {
         installIfNeeded()
@@ -164,6 +151,7 @@ enum FontRowDragImage {
         _ = screenPoint
         let pointer = table.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
         let origin = NSPoint(x: pointer.x - 22, y: table.isFlipped ? pointer.y - 16 : pointer.y + 16 - image.size.height)
+        lastDrag = (image, CGPoint(x: -22, y: -16))
         session.draggingFormation = .none
 
         var index = 0
