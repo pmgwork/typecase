@@ -17,6 +17,32 @@ extension Notification.Name {
     static let sidebarAddArrived = Notification.Name("TypeCaseSidebarAddArrived")
 }
 
+/// How many times something has arrived in each sidebar row, so its label
+/// can acknowledge each arrival. The labels read it themselves.
+@MainActor
+@Observable
+final class SidebarArrivals {
+    static let shared = SidebarArrivals()
+
+    private var counts: [SidebarAddTarget: Int] = [:]
+    @ObservationIgnored private var observer: (any NSObjectProtocol)?
+
+    private init() {
+        observer = NotificationCenter.default.addObserver(
+            forName: .sidebarAddArrived,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let target = note.object as? SidebarAddTarget else { return }
+            MainActor.assumeIsolated { self?.counts[target, default: 0] += 1 }
+        }
+    }
+
+    func count(for target: SidebarAddTarget) -> Int {
+        counts[target] ?? 0
+    }
+}
+
 /// Shows fonts being added to a sidebar row: a chip with the font's name
 /// leaves the pointer, flies into the row, and a small panel opens from the
 /// row listing what arrived. It is drawn in a transparent, click-through
@@ -79,25 +105,55 @@ enum AddFeedback {
     }
 
     /// Draws the dragged card into `target`'s row the moment it is dropped
-    /// there: the card shrinks from under the pointer into the row's icon,
-    /// and the row acknowledges it as it lands. This starts before the
-    /// dropped fonts are read, so release and response read as one gesture.
-    static func absorbDrop(into target: SidebarAddTarget) {
+    /// there: the card glides from its drop location into the row's icon,
+    /// and the row acknowledges it as it lands.
+    static func absorbDrop(into target: SidebarAddTarget, from screenCardRect: NSRect? = nil) {
         guard let drag = FontRowDragImage.lastDrag,
               let row = rows[target]?.view, let window = row.window, row.visibleRect.height > 0 else {
             NotificationCenter.default.post(name: .sidebarAddArrived, object: target)
             return
         }
         let pointer = NSEvent.mouseLocation
-        // Where AppKit drew the card: its top-left corner offset from the pointer.
-        let card = NSRect(
-            x: pointer.x + drag.offset.x,
-            y: pointer.y - drag.offset.y - drag.image.size.height,
-            width: drag.image.size.width,
-            height: drag.image.size.height
+        var card: NSRect
+        if let screenCardRect {
+            card = screenCardRect
+        } else {
+            // Where AppKit drew the card: its top-left corner offset from the pointer.
+            card = NSRect(
+                x: pointer.x + drag.offset.x,
+                y: pointer.y - drag.offset.y - drag.image.size.height,
+                width: drag.image.size.width,
+                height: drag.image.size.height
+            )
+        }
+        // Over a drop target the system draws the drag image smaller and
+        // fainter, about the pointer, than the frame it reports; the card
+        // takes over at that size so it does not grow at the handoff.
+        card = NSRect(
+            x: pointer.x + (card.minX - pointer.x) * dropTargetScale,
+            y: pointer.y + (card.minY - pointer.y) * dropTargetScale,
+            width: card.width * dropTargetScale,
+            height: card.height * dropTargetScale
         )
         let rowOnScreen = window.convertToScreen(row.convert(row.bounds, to: nil))
         overlay(for: window).absorb(image: drag.image, from: card, into: rowOnScreen, target: target)
+    }
+
+    /// How large the system draws a drag image over a drop target, measured
+    /// from screen recordings.
+    private static let dropTargetScale: CGFloat = 0.83
+    /// How opaque it draws it there.
+    static let dropTargetOpacity: Double = 0.85
+
+    /// Puts the overlay window up while a font drag hovers over `window`'s
+    /// sidebar, so a drop's card can appear in the very next frame.
+    static func prepareForDrop(in window: NSWindow) {
+        overlay(for: window).prepare()
+    }
+
+    /// Takes the overlay down again when the drag leaves without dropping.
+    static func cancelDrop(in window: NSWindow) {
+        overlays[ObjectIdentifier(window)]?.hideIfIdle()
     }
 
     /// Plays the feedback for families just added to `target`. Without a
@@ -199,9 +255,18 @@ enum AddFeedback {
             model.absorb = AddFeedbackModel.Absorb(
                 image: image,
                 card: local(card),
-                landing: local(NSRect(x: row.minX + 20, y: row.midY, width: 0, height: 0)).origin,
+                landing: local(NSRect(x: row.minX + 25, y: row.midY, width: 0, height: 0)).origin,
                 target: target
             )
+        }
+
+        func prepare() {
+            guard let parent else { return }
+            show(over: parent)
+        }
+
+        func hideIfIdle() {
+            if model.event == nil, model.absorb == nil { hide() }
         }
 
         private func show(over parent: NSWindow) {
@@ -456,28 +521,39 @@ private struct AddFeedbackEventView: View {
     }
 }
 
-/// The dropped card, shrinking from where the drag left it into the row's
-/// icon as if drawn in, speeding up as it goes.
+/// The dropped card, taking over from the drag image exactly where it was
+/// released and shrinking into the row's icon. It stays solid while it
+/// travels and only fades in the last stretch, so the eye can follow it in.
 private struct AbsorbView: View {
     let absorb: AddFeedbackModel.Absorb
     let finish: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var drawnIn = false
+    @State private var fadedOut = false
 
-    static let duration = 0.26
+    static let duration = 0.3
+    private static let fadeDelay = 0.18
 
     var body: some View {
         Image(nsImage: absorb.image)
             .resizable()
             .frame(width: absorb.card.width, height: absorb.card.height)
-            .scaleEffect(drawnIn ? 0.06 : 1)
-            .opacity(drawnIn ? 0 : 1)
+            .scaleEffect(drawnIn ? 0.08 : 1)
+            .opacity(fadedOut ? 0 : AddFeedback.dropTargetOpacity)
             .position(drawnIn ? absorb.landing : CGPoint(x: absorb.card.midX, y: absorb.card.midY))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .task {
-                withAnimation(.timingCurve(0.5, 0, 0.9, 0.6, duration: Self.duration)) { drawnIn = true }
+                if reduceMotion {
+                    NotificationCenter.default.post(name: .sidebarAddArrived, object: absorb.target)
+                    finish()
+                    return
+                }
+                // Starts gently from the release, then accelerates into the icon.
+                withAnimation(.timingCurve(0.45, 0, 0.75, 0.6, duration: Self.duration)) { drawnIn = true }
+                withAnimation(.easeIn(duration: Self.duration - Self.fadeDelay).delay(Self.fadeDelay)) { fadedOut = true }
                 try? await Task.sleep(for: .seconds(Self.duration * 0.85))
                 NotificationCenter.default.post(name: .sidebarAddArrived, object: absorb.target)
-                try? await Task.sleep(for: .seconds(Self.duration * 0.2))
+                try? await Task.sleep(for: .seconds(Self.duration * 0.15 + 0.02))
                 finish()
             }
     }

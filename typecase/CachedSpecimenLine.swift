@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import CoreText
 
 /// A shaped single line is independent of the current viewport width.
@@ -32,17 +33,46 @@ import CoreText
     let width: CGFloat
     let ascent: CGFloat
     let descent: CGFloat
-    private let token: CTLine
+    private let text: String
+    private let attributes: [NSAttributedString.Key: Any]
     private let tokenWidth: CGFloat
-    private var truncated = BoundedCache<CGFloat, CTLine>(countLimit: 4)
+
+    /// Which line is drawn: the whole specimen, or the specimen cut after a
+    /// UTF-16 offset. A live resize moves through a handful of cuts, so
+    /// keying by the cut, not the pixel width, shapes and rasterizes each
+    /// cut once instead of on every frame.
+    private enum Variant: Hashable {
+        case full
+        case cut(Int)
+        /// Bidirectional text keeps Core Text's own truncation, by width.
+        case width(Int)
+    }
+    private var variants = BoundedCache<Variant, CTLine>(countLimit: 16)
+
+    /// Caret positions where a left-to-right line can end before the
+    /// ellipsis; `nil` when the line holds right-to-left runs.
+    private lazy var cutPoints: [(offset: Int, x: CGFloat)]? = makeCutPoints()
+
+    private struct ImageKey: Hashable {
+        let variant: Variant
+        let height: Int
+        let red: Float
+        let green: Float
+        let blue: Float
+        let alpha: Float
+        let scale: CGFloat
+    }
+    private var images = BoundedCache<ImageKey, CGImage>(countLimit: 8)
 
     init(text: String, font: NSFont) {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
         ]
+        self.text = text
+        self.attributes = attributes
         line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
-        token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
+        let token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
         width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
         tokenWidth = CGFloat(CTLineGetTypographicBounds(token, nil, nil, nil))
         var ascent: CGFloat = 0
@@ -53,12 +83,103 @@ import CoreText
     }
 
     func fitting(_ availableWidth: CGFloat) -> CTLine? {
+        variant(fitting: availableWidth)?.1
+    }
+
+    /// The specimen rasterized at its own width, for a view that clips it to
+    /// the available width. Widths that share a cut share one image.
+    func image(fitting availableWidth: CGFloat, height: CGFloat,
+               red: Float, green: Float, blue: Float, alpha: Float, scale: CGFloat) -> CGImage? {
+        guard height > 0, let (variant, line) = variant(fitting: availableWidth) else { return nil }
+        let key = ImageKey(
+            variant: variant, height: max(1, Int(ceil(height))),
+            red: red, green: green, blue: blue, alpha: alpha, scale: scale
+        )
+        if let hit = images.value(forKey: key) { return hit }
+        let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let logicalWidth = max(1, Int(ceil(lineWidth)) + 2)
+        let pixelWidth = max(1, Int(ceil(CGFloat(logicalWidth) * scale)))
+        let pixelHeight = max(1, Int(ceil(CGFloat(key.height) * scale)))
+        guard let context = CGContext(
+            data: nil, width: pixelWidth, height: pixelHeight,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGImageByteOrderInfo.order32Host.rawValue
+        ) else { return nil }
+        context.scaleBy(x: scale, y: scale)
+        context.setFillColor(CGColor(red: CGFloat(red), green: CGFloat(green),
+                                     blue: CGFloat(blue), alpha: CGFloat(alpha)))
+        let baseline = (height - ascent - descent) / 2 + descent
+        context.translateBy(x: 0, y: baseline)
+        context.textMatrix = .identity
+        CTLineDraw(line, context)
+        guard let cgImage = context.makeImage() else { return nil }
+        images.insert(cgImage, forKey: key)
+        return cgImage
+    }
+
+    private func variant(fitting availableWidth: CGFloat) -> (Variant, CTLine)? {
         guard availableWidth.isFinite, availableWidth > 0 else { return nil }
-        if width <= availableWidth { return line }
+        if width <= availableWidth { return (.full, line) }
         guard availableWidth >= tokenWidth else { return nil }
-        if let hit = truncated.value(forKey: availableWidth) { return hit }
-        guard let result = CTLineCreateTruncatedLine(line, Double(availableWidth), .end, token) else { return nil }
-        truncated.insert(result, forKey: availableWidth)
+        guard let cuts = cutPoints else {
+            let key = Variant.width(Int(floor(availableWidth)))
+            if let hit = variants.value(forKey: key) { return (key, hit) }
+            let token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
+            guard let result = CTLineCreateTruncatedLine(line, Double(floor(availableWidth)), .end, token) else {
+                return nil
+            }
+            variants.insert(result, forKey: key)
+            return (key, result)
+        }
+        // The last cut whose text and ellipsis fit; kerning against the
+        // ellipsis can widen a cut slightly, so step back while it overflows.
+        var low = 0
+        var high = cuts.count
+        while low < high {
+            let mid = (low + high) / 2
+            if cuts[mid].x + tokenWidth <= availableWidth { low = mid + 1 } else { high = mid }
+        }
+        var index = low - 1
+        while true {
+            let offset = index >= 0 ? cuts[index].offset : 0
+            let candidate = truncatedLine(cutAt: offset)
+            if index < 0 || CGFloat(CTLineGetTypographicBounds(candidate, nil, nil, nil)) <= availableWidth {
+                return (.cut(offset), candidate)
+            }
+            index -= 1
+        }
+    }
+
+    private func truncatedLine(cutAt offset: Int) -> CTLine {
+        let key = Variant.cut(offset)
+        if let hit = variants.value(forKey: key) { return hit }
+        let prefix = (text as NSString).substring(to: offset)
+        let result = CTLineCreateWithAttributedString(
+            NSAttributedString(string: prefix + "…", attributes: attributes)
+        )
+        variants.insert(result, forKey: key)
         return result
+    }
+
+    private func makeCutPoints() -> [(offset: Int, x: CGFloat)]? {
+        let runs = CTLineGetGlyphRuns(line) as? [CTRun] ?? []
+        if runs.contains(where: { CTRunGetStatus($0).contains(.rightToLeft) }) { return nil }
+        var cuts: [(offset: Int, x: CGFloat)] = []
+        var offset = 0
+        for character in text.dropLast() {
+            offset += character.utf16.count
+            // Like Core Text, never leave whitespace before the ellipsis.
+            guard !character.isWhitespace else { continue }
+            cuts.append((offset, CTLineGetOffsetForStringIndex(line, offset, nil)))
+        }
+        // Ligature carets are interpolated; keep the positions increasing
+        // so the search stays valid.
+        var maxX = -CGFloat.infinity
+        return cuts.filter { cut in
+            guard cut.x > maxX else { return false }
+            maxX = cut.x
+            return true
+        }
     }
 }

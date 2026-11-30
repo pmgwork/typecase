@@ -82,10 +82,20 @@ enum FontRowDragImage {
 
     private static var pending: [Pending] = []
     private static var isInstalled = false
+    private static var activeSessionID: ObjectIdentifier?
+
+    /// Whether a font drag initiated from the library list is currently in flight.
+    private(set) static var isDragging = false
 
     /// The card of the latest font drag, and where its top-left corner sits
     /// from the pointer (x right, y down), so a drop can carry it on.
     private(set) static var lastDrag: (image: NSImage, offset: CGPoint)?
+
+    static func endSession(_ session: NSDraggingSession) {
+        guard activeSessionID == ObjectIdentifier(session) else { return }
+        activeSessionID = nil
+        isDragging = false
+    }
 
     /// Called as each dragged row's item is made, in row order.
     static func record(_ makeCard: @escaping (Int) -> FontDragPreview) {
@@ -152,6 +162,8 @@ enum FontRowDragImage {
         let pointer = table.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
         let origin = NSPoint(x: pointer.x - 22, y: table.isFlipped ? pointer.y - 16 : pointer.y + 16 - image.size.height)
         lastDrag = (image, CGPoint(x: -22, y: -16))
+        activeSessionID = ObjectIdentifier(session)
+        isDragging = true
         session.draggingFormation = .none
 
         var index = 0

@@ -202,19 +202,33 @@ struct ComparisonPanel: View, Equatable {
     }
 
     private func header(count: Int, familyIDs: [FontFamily.ID]) -> some View {
-        HStack(spacing: 8) {
-            glassButton(String(localized: "Close"), systemImage: "xmark", action: close)
-            Text(String(localized: "\(count) fonts"))
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(textColor.opacity(0.8))
-                .lineLimit(1)
-                .padding(.leading, 4)
-            Spacer(minLength: 8)
-            PreviewSizeControl(size: Binding(get: { size ?? settings.previewSize }, set: { size = $0 }))
-            addToMenu(familyIDs)
-                .popover(isPresented: $savingAsTag, arrowEdge: .bottom) { saveAsTagForm(familyIDs) }
+        GeometryReader { proxy in
+            let progress = min(1, max(0, (proxy.size.width - 272) / 68))
+            let sliderWidth = 36 + 48 * progress
+            HStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    glassButton(String(localized: "Close"), systemImage: "xmark", action: close)
+                    Text(String(localized: "\(count) fonts"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(textColor.opacity(0.8))
+                        .lineLimit(1)
+                        .allowsTightening(true)
+                        .minimumScaleFactor(0.85)
+                        .padding(.leading, 2)
+                }
+                Spacer(minLength: 4)
+                HStack(spacing: 5) {
+                    PreviewSizeControl(
+                        size: Binding(get: { size ?? settings.previewSize }, set: { size = $0 }),
+                        sliderWidth: sliderWidth
+                    )
+                    addToMenu(familyIDs)
+                        .popover(isPresented: $savingAsTag, arrowEdge: .bottom) { saveAsTagForm(familyIDs) }
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.horizontal, 10)
         .frame(height: LibraryPanel.headerHeight)
         .background { WindowDragArea() }
     }

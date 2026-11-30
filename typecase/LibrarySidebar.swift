@@ -24,12 +24,14 @@ struct SidebarColumn<Content: View>: View {
                 .frame(width: width)
                 .frame(maxHeight: .infinity)
                 .background {
-                    Rectangle()
-                        .fill(.white)
-                        .colorEffect(ShaderLibrary.sidebarGrain())
-                        .opacity(0.045)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    if !reveal.isMoving {
+                        Rectangle()
+                            .fill(.white)
+                            .colorEffect(ShaderLibrary.sidebarGrain())
+                            .opacity(0.045)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
                 }
                 // Hiding narrows the column instead of removing it, so the
                 // library widens in step and the rows slide out from under the edge.
@@ -154,9 +156,12 @@ struct SidebarRow<Label: View, Accessory: View>: View {
             disclosureControl
                 .frame(width: SidebarRowStyle.gutter)
             HStack(spacing: 6) {
+                // Only SwiftUI-drawn parts blur under the window buttons; the
+                // accessory may hold AppKit controls the shader cannot draw.
                 label
                     .fontWeight(isSelected ? .semibold : .regular)
                     .lineLimit(1)
+                    .progressiveTopBlur(from: .window, height: ProgressiveBlur.sidebarBand)
                 Spacer(minLength: 4)
                 accessory
                 if badge > 0 {
@@ -164,6 +169,7 @@ struct SidebarRow<Label: View, Accessory: View>: View {
                         .font(.system(size: 11))
                         .monospacedDigit()
                         .foregroundStyle((style?.ink ?? .primary).opacity(0.55))
+                        .progressiveTopBlur(from: .window, height: ProgressiveBlur.sidebarBand)
                 }
             }
             .frame(maxHeight: .infinity)
@@ -180,7 +186,9 @@ struct SidebarRow<Label: View, Accessory: View>: View {
         }
         .padding(.trailing, 8)
         .frame(height: SidebarRowStyle.height)
-        .background { shading }
+        .background {
+            shading.progressiveTopBlur(from: .window, height: ProgressiveBlur.sidebarBand)
+        }
         .padding(.horizontal, SidebarRowStyle.inset)
         .onHover { isHovered = $0 }
     }
@@ -329,6 +337,46 @@ struct WindowButtons: NSViewRepresentable {
                     MainActor.assumeIsolated { if let window { self?.take(from: window) } }
                 },
             ]
+            // AppKit puts the buttons back at the system's place when it
+            // rebuilds the title bar: after SwiftUI applies the window's
+            // style, and when the window becomes or stops being key or main.
+            // Checked on each of those and on every window update, which is
+            // cheap, and once more after AppKit has finished its own pass.
+            let rebuilds: [Notification.Name] = [
+                NSWindow.didUpdateNotification,
+                NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                NSWindow.didBecomeMainNotification, NSWindow.didResignMainNotification,
+                NSWindow.didChangeOcclusionStateNotification,
+            ]
+            observers += rebuilds.map { name in
+                NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self, weak window] _ in
+                    MainActor.assumeIsolated {
+                        guard let window else { return }
+                        self?.retakeIfReplaced(in: window)
+                        // Not after updates: they come every pass of the run
+                        // loop, which the follow-up would keep busy.
+                        guard name != NSWindow.didUpdateNotification else { return }
+                        DispatchQueue.main.async { [weak self, weak window] in
+                            if let window { self?.retakeIfReplaced(in: window) }
+                        }
+                    }
+                }
+            }
+        }
+
+        fileprivate func retakeIfReplaced(in window: NSWindow) {
+            guard !homes.isEmpty, !window.styleMask.contains(.fullScreen) else { return }
+            let current = Self.kinds.compactMap(window.standardWindowButton)
+            // Only buttons back in the title bar count: a button in another
+            // host's slot belongs to that host, and taking it back would
+            // have the two trade it on every update.
+            guard current.contains(where: { !($0.superview is Slot) }) else { return }
+            // The window's buttons are fresh ones, or were put back into the
+            // title bar; take them again.
+            slots.forEach { $0.removeFromSuperview() }
+            slots = []
+            homes = []
+            take(from: window)
         }
 
         private func take(from window: NSWindow) {
@@ -421,6 +469,17 @@ struct WindowButtons: NSViewRepresentable {
         override func viewWillDraw() {
             follow()
             super.viewWillDraw()
+        }
+
+        /// AppKit takes the button back into the title bar now and then,
+        /// even with the window idle; the host takes it again right after.
+        override func willRemoveSubview(_ subview: NSView) {
+            super.willRemoveSubview(subview)
+            guard subview === button else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let host = self?.superview as? Host, let window = host.window else { return }
+                host.retakeIfReplaced(in: window)
+            }
         }
 
         /// Asked by the button, as of its title bar, whether to show its symbol.
@@ -539,14 +598,12 @@ final class PanelReveal {
     static let duration: CFTimeInterval = 0.5
 
     private(set) var value: Double
-    /// Where `value` is heading: 1 while showing, 0 while hiding. It changes
-    /// only when a reveal starts, so the layout can be planned for the end.
-    private(set) var target: Double
-    var isMoving: Bool { value != target }
+    @ObservationIgnored private var target: Double
     /// Stored separately from `value` so child columns can react to open/close
     /// transitions without re-evaluating on every display frame.
     private(set) var isVisible: Bool
     private(set) var isSettledVisible: Bool
+    private(set) var isMoving = false
 
     @ObservationIgnored private var start: CFTimeInterval?
     @ObservationIgnored private var from = 0.0
@@ -576,11 +633,13 @@ final class PanelReveal {
             value = target
             if isVisible != visible { isVisible = visible }
             if isSettledVisible != visible { isSettledVisible = visible }
+            if isMoving { isMoving = false }
             return
         }
         from = value
         to = target
         start = nil
+        if !isMoving { isMoving = true }
         if isSettledVisible { isSettledVisible = false }
         let nextVisible = visible || value > 0
         if isVisible != nextVisible { isVisible = nextVisible }
@@ -606,6 +665,7 @@ final class PanelReveal {
             if isVisible != finalVisible { isVisible = finalVisible }
             let finalSettled = to == 1
             if isSettledVisible != finalSettled { isSettledVisible = finalSettled }
+            if isMoving { isMoving = false }
             #if DEBUG
             if let worst = frameIntervals.max(), !frameIntervals.isEmpty {
                 let mean = frameIntervals.reduce(0, +) / Double(frameIntervals.count)

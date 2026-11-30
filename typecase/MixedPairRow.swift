@@ -85,12 +85,6 @@ struct MixedPairRow: View, Equatable {
                     .fill(selectionTint.opacity(0.22))
             }
         }
-        // The system's accent selection is suppressed while the row draws its
-        // own veil, otherwise the blue fights the custom canvas color.
-        .background(TableRowEmphasisConfigurator(
-            isEmphasized: selectionTint == nil,
-            hidesSelectionHighlight: selectionTint != nil
-        ))
         .contentShape(.rect)
         .help(name)
     }

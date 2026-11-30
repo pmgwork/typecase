@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Environment(FontCatalog.self) private var catalog
@@ -8,8 +9,6 @@ struct ContentView: View {
     @EnvironmentObject private var mixedPairDraft: MixedPairDraft
     @State private var viewState = LibraryViewState()
     @SceneStorage("sidebarVisible") private var sidebarVisible = true
-    @State private var sidebarCollapsedForComparison = false
-    @State private var sidebarPreferredDuringComparison = false
     @AppStorage("sidebarWidth") private var sidebarWidth = 210.0
     /// Follows `sidebarVisible` frame by frame.
     @State private var sidebarReveal = PanelReveal(visible: true, name: "sidebar")
@@ -26,15 +25,6 @@ struct ContentView: View {
     /// closing Similar Fonts does not flash an empty ComparisonPanel mid-slide.
     @State private var displayedSimilarityAnchor: SimilarityAnchor?
 
-    /// Explicit sidebar commands override automatic comparison restoration.
-    private var sidebarVisibility: Binding<Bool> {
-        Binding(get: { sidebarVisible }, set: { visible in
-            sidebarCollapsedForComparison = false
-            sidebarPreferredDuringComparison = visible && viewState.hasRightPanel
-            sidebarVisible = visible
-        })
-    }
-
     private var preferredRightPanelWidth: Double {
         viewState.similarityAnchor == nil ? comparisonWidth : similarityWidth
     }
@@ -43,7 +33,6 @@ struct ContentView: View {
     /// window constraints and the other pane's last resize.
     private var rightPanelWidth: Binding<Double> {
         Binding(get: { preferredRightPanelWidth }, set: { width in
-            sidebarPreferredDuringComparison = false
             if viewState.similarityAnchor != nil {
                 similarityWidth = width
             } else {
@@ -69,30 +58,23 @@ struct ContentView: View {
                 sidebarReveal: sidebarReveal, comparisonReveal: comparisonReveal,
                 background: toolbarColor, edgeColor: toolbarInk.opacity(0.06)
             ) {
-                VStack(spacing: 0) {
-                    WindowDragArea()
-                        .frame(height: LibraryPanel.margin + LibraryPanel.headerHeight)
-                        .overlay(alignment: .topLeading) {
-                            WindowButtons()
-                                .frame(width: WindowButtons.size.width, height: LibraryPanel.headerHeight)
-                                .padding(.top, LibraryPanel.margin)
-                                .padding(.leading, 22)
-                        }
-                    Sidebar(catalog: catalog, viewState: viewState)
-                        .equatable()
-                }
+                // The rows scroll up under the window buttons and blur there,
+                // as the library's rows do under its controls.
+                Sidebar(catalog: catalog, viewState: viewState)
+                    .equatable()
+                    .contentMargins(.top, ProgressiveBlur.sidebarBand, for: .scrollContent)
+                    .overlay(alignment: .top) {
+                        WindowDragArea()
+                            .frame(height: ProgressiveBlur.sidebarBand)
+                            .overlay(alignment: .topLeading) {
+                                WindowButtons()
+                                    .frame(width: WindowButtons.size.width, height: LibraryPanel.headerHeight)
+                                    .padding(.top, LibraryPanel.margin)
+                                    .padding(.leading, 22)
+                            }
+                    }
             } library: {
-                LiveColumnSplit(trailingWidth: { (inspectorWidth + 1) * inspectorReveal.value },
-                                settledMainWidth: { [available = geometry.size.width] in
-                    guard sidebarReveal.isMoving || comparisonReveal.isMoving || inspectorReveal.isMoving
-                    else { return nil }
-                    return LibraryColumnLayout.settledLibraryWidth(
-                        available: available, sidebarWidth: sidebarWidth,
-                        sidebarVisible: sidebarReveal.target == 1,
-                        preferredComparisonWidth: preferredRightPanelWidth,
-                        comparisonVisible: comparisonReveal.target == 1
-                    ) - (inspectorWidth + 1) * inspectorReveal.target
-                }) {
+                LiveColumnSplit(trailingWidth: { inspectorLiveWidth(available: geometry.size.width) }) {
                     FontLibraryView(catalog: catalog, viewState: viewState)
                         .equatable()
                 } trailing: {
@@ -103,8 +85,8 @@ struct ContentView: View {
                         FontInspector(
                             catalog: catalog,
                             viewState: viewState,
-                            isVisible: inspectorReveal.isVisible,
-                            isSettled: inspectorReveal.isSettledVisible
+                            isVisible: inspectorReveal.isVisible && !inspectorCovered,
+                            isSettled: inspectorReveal.isSettledVisible && !inspectorCovered
                         )
                         .equatable()
                         .scrollContentBackground(.hidden)
@@ -118,7 +100,7 @@ struct ContentView: View {
                         catalog: catalog,
                         viewState: viewState,
                         sidebarVisible: sidebarVisible,
-                        sidebarVisibility: sidebarVisibility,
+                        sidebarVisibility: $sidebarVisible,
                         inspectorVisible: $inspectorVisible,
                         searchFocused: $searchFocused
                     )
@@ -137,38 +119,47 @@ struct ContentView: View {
                     .equatable()
                 }
             }
-            .onChange(of: sidebarVisible && LibraryColumnLayout.shouldCollapseSidebar(
-                available: geometry.size.width, sidebarWidth: sidebarWidth,
-                isComparing: viewState.hasRightPanel, preferredComparisonWidth: preferredRightPanelWidth,
-                sidebarHasPriority: sidebarPreferredDuringComparison
-            ), initial: true) { _, collapse in
-                if collapse {
-                    sidebarCollapsedForComparison = viewState.hasRightPanel
-                        && !LibraryColumnLayout.shouldCollapseSidebar(
-                            available: geometry.size.width, sidebarWidth: sidebarWidth, isComparing: false)
-                    sidebarVisible = false
-                }
-            }
-            .onChange(of: viewState.hasRightPanel) { _, comparing in
-                sidebarPreferredDuringComparison = false
-                guard !comparing, sidebarCollapsedForComparison else { return }
-                sidebarCollapsedForComparison = false
-                if !LibraryColumnLayout.shouldCollapseSidebar(
-                    available: geometry.size.width, sidebarWidth: sidebarWidth, isComparing: false
-                ) {
-                    sidebarVisible = true
-                }
-            }
         }
         // The window has no title bar or toolbar: the sidebar's background is
         // the window's, the library's panel sits on it, and the panel's top
         // carries the library's controls.
         .ignoresSafeArea(.container, edges: .top)
         .background { SidebarBackground(color: settings.previewBackgroundColor).ignoresSafeArea() }
-        .focusedSceneValue(\.sidebarVisible, sidebarVisibility)
+        .environment(\.isColumnRevealing, isColumnRevealing)
+        .focusedSceneValue(\.sidebarVisible, $sidebarVisible)
     }
 
+    private var isColumnRevealing: Bool {
+        sidebarReveal.isMoving || inspectorReveal.isMoving || comparisonReveal.isMoving
+    }
+
+    /// The inspector as the window lays it out: a right panel takes its place.
     private var inspectorShown: Bool { inspectorVisible && !viewState.hasRightPanel }
+
+    /// Whether a right panel has finished sliding over the inspector.
+    private var inspectorCovered: Bool {
+        viewState.hasRightPanel && comparisonReveal.isSettledVisible
+    }
+
+    /// The inspector's width inside the library's panel. A right panel does
+    /// not close it: sliding in, the panel first covers the inspector, which
+    /// stays where it is and is clipped from its trailing edge, and only once
+    /// it has reached the inspector's leading edge pushes the font list.
+    /// Closing plays the same backwards.
+    private func inspectorLiveWidth(available: CGFloat) -> CGFloat {
+        let full = (inspectorWidth + 1) * inspectorReveal.value
+        let progress = comparisonReveal.value
+        guard full > 0, progress > 0 else { return full }
+        let panel = LibraryColumnLayout.comparisonWidth(
+            preferred: preferredRightPanelWidth, available: available,
+            sidebarWidth: sidebarWidth, sidebarProgress: sidebarReveal.value,
+            comparisonProgress: progress
+        ) + LibraryColumnLayout.margin
+        // A panel narrower than the inspector covers it faster, so the
+        // inspector is gone once the panel is in.
+        let covered = panel * progress * max(1, full / max(panel, 1))
+        return max(0, full - covered)
+    }
 
     /// Moves each column's reveal when it is shown or hidden. A state
     /// restored at launch shows at once; a change animates.
@@ -177,7 +168,7 @@ struct ContentView: View {
             .onChange(of: sidebarVisible, initial: true) { old, visible in
                 sidebarReveal.show(visible, in: old == visible ? nil : window?.contentView)
             }
-            .onChange(of: inspectorShown, initial: true) { old, shown in
+            .onChange(of: inspectorVisible, initial: true) { old, shown in
                 inspectorReveal.show(shown, in: old == shown ? nil : window?.contentView)
             }
             .onChange(of: viewState.hasRightPanel, initial: true) { old, comparing in
@@ -197,6 +188,31 @@ struct ContentView: View {
             }
     }
 
+    /// The sidebar is never closed for the window's sake, so an open one
+    /// counts toward the window's narrowest width.
+    private var minimumWindowWidth: CGFloat {
+        let sidebar = sidebarVisible ? sidebarWidth : 0
+        if viewState.hasRightPanel {
+            return LibraryColumnLayout.minimumWindowWidth(sidebarWidth: sidebar)
+        }
+        return (inspectorShown ? 560 : 400) + max(0, sidebar - LibraryColumnLayout.margin)
+    }
+
+    /// Raises the window's minimum width, widening the window when it is
+    /// narrower, so a column that opens always has its room.
+    private func applyMinimumWidth(_ width: CGFloat) {
+        guard let window else { return }
+        window.contentMinSize = NSSize(width: width, height: 520)
+        let content = window.contentRect(forFrameRect: window.frame)
+        guard content.width < width else { return }
+        var frame = window.frame
+        frame.size.width += width - content.width
+        if let visible = window.screen?.visibleFrame, frame.maxX > visible.maxX {
+            frame.origin.x = max(visible.minX, visible.maxX - frame.width)
+        }
+        window.setFrame(frame, display: true, animate: true)
+    }
+
     var body: some View {
         @Bindable var settings = settings
         revealing(columns)
@@ -213,13 +229,9 @@ struct ContentView: View {
         .onChange(of: settings.previewBackgroundColor, initial: true) { _, canvas in
             SpecimenAccent.canvas = canvas.map(NSColor.init)
         }
-        // Preserve room for both toolbars at comparison's minimum width,
-        // including the sidebar when the user has explicitly reopened it.
-        .frame(minWidth: viewState.hasRightPanel
-               ? LibraryColumnLayout.minimumWindowWidth(
-                   sidebarWidth: sidebarVisible && sidebarPreferredDuringComparison ? sidebarWidth : 0)
-               : 950,
-               minHeight: 520)
+        // Preserve room for every open column's controls.
+        .frame(minWidth: minimumWindowWidth, minHeight: 520)
+        .onChange(of: minimumWindowWidth) { _, width in applyMinimumWidth(width) }
         .onReceive(NotificationCenter.default.publisher(for: .addFontFolder)) { _ in
             // The File menu command is not tied to a window; only the frontmost
             // library window navigates to the newly added folder, even while
@@ -235,6 +247,7 @@ struct ContentView: View {
         .background(WindowAccessor {
             window = $0
             if let window = $0 {
+                window.contentMinSize = NSSize(width: minimumWindowWidth, height: 520)
                 LibraryWindows.register(window)
 
             }
@@ -298,15 +311,15 @@ private struct LibraryHeaderView: View, Equatable {
         settings.previewTextColor ?? .primary
     }
 
-    private var searchField: some View {
+    private func searchField(width: CGFloat) -> some View {
         HStack(spacing: 0) {
             ToolbarSearchField(text: $viewState.searchText, isFocused: $searchFocused)
                 .frame(maxWidth: .infinity)
             LibraryFilterMenu(viewState: viewState)
-                .frame(width: 36, height: 36)
+                .frame(width: 26, height: 36)
         }
-            .frame(width: 220)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 5)
+            .frame(minWidth: 58, maxWidth: width)
             .frame(height: 36)
             .glassEffect(.regular, in: .capsule)
             // The field's own focus ring follows its inner bezel, not
@@ -321,67 +334,74 @@ private struct LibraryHeaderView: View, Equatable {
 
     var body: some View {
         @Bindable var settings = settings
-        HStack(spacing: 8) {
-            SidebarToggle(isVisible: sidebarVisibility, ink: toolbarInk)
-            PreviewSizeControl(size: $settings.previewSize)
-            PreviewColorsControl()
-            Spacer(minLength: 8)
-            if catalog.isUpdatingActivation {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(verbatim: "\(catalog.activationCompletedFiles)/\(catalog.activationTotalFiles)")
-                        .monospacedDigit()
-                        .font(.caption)
+        GeometryReader { proxy in
+            let width = proxy.size.width
+            // The slider and the search field give up their 204 pt only once
+            // the controls would otherwise meet: at 584 pt with the compare
+            // and inspector buttons, 82 pt less while a right panel hides them.
+            let fullWidth: CGFloat = viewState.hasRightPanel ? 502 : 584
+            let progress = min(1, max(0, (width - (fullWidth - 204)) / 204))
+            let sliderWidth = 36 + 48 * progress
+            let searchWidth = 84 + 156 * progress
+            HStack(spacing: 0) {
+                HStack(spacing: 5) {
+                    SidebarToggle(isVisible: sidebarVisibility, ink: toolbarInk)
+                    PreviewSizeControl(size: $settings.previewSize, sliderWidth: sliderWidth)
+                    PreviewColorsControl()
                 }
-                .foregroundStyle(toolbarInk)
-                .accessibilityLabel(String(localized: "Change Font Activation"))
-                .help(String(localized: "Change Font Activation"))
-            }
-            // Beside the inspector's button: the comparison opens in the
-            // inspector's place.
-            Button {
-                if viewState.isComparing {
-                    viewState.isComparing = false
-                } else {
-                    viewState.startComparison(catalog: catalog)
+                Spacer(minLength: 6)
+                HStack(spacing: 5) {
+                    if catalog.isUpdatingActivation {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(verbatim: "\(catalog.activationCompletedFiles)/\(catalog.activationTotalFiles)")
+                                .monospacedDigit()
+                                .font(.caption)
+                        }
+                        .foregroundStyle(toolbarInk)
+                        .accessibilityLabel(String(localized: "Change Font Activation"))
+                        .help(String(localized: "Change Font Activation"))
+                    }
+                    // The comparison and similar-fonts panels carry their own
+                    // close buttons, so these two step aside while one is open.
+                    if !viewState.hasRightPanel {
+                        // Beside the inspector's button: the comparison opens in the
+                        // inspector's place.
+                        Button {
+                            viewState.startComparison(catalog: catalog)
+                        } label: {
+                            Image(systemName: "rectangle.split.2x1")
+                                .font(.system(size: 15))
+                                .frame(width: 36, height: 36)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(toolbarInk)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                        .disabled(!viewState.selection.contains(where: { !FontPair.isSelectionID($0) }))
+                        .help(String(localized: "Compare"))
+                        .accessibilityLabel(String(localized: "Compare"))
+                        Button {
+                            inspectorVisible.toggle()
+                        } label: {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 15))
+                                .frame(width: 36, height: 36)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(toolbarInk)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                        .help(String(localized: "Show or hide the inspector"))
+                        .accessibilityLabel(String(localized: "Inspector"))
+                    }
+                    searchField(width: searchWidth)
                 }
-            } label: {
-                Image(systemName: "rectangle.split.2x1")
-                    .font(.system(size: 15))
-                    .frame(width: 36, height: 36)
-                    .background(toolbarInk.opacity(viewState.isComparing ? 0.16 : 0), in: Circle())
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(toolbarInk)
-            .glassEffect(.regular.interactive(), in: .circle)
-            .disabled(!viewState.isComparing && !viewState.selection.contains(where: { !FontPair.isSelectionID($0) }))
-            .help(String(localized: "Compare"))
-            .accessibilityLabel(String(localized: "Compare"))
-            .accessibilityAddTraits(viewState.isComparing ? .isSelected : [])
-            Button {
-                // While comparing, the inspector's button brings the inspector back.
-                if viewState.hasRightPanel {
-                    viewState.closeRightPanel()
-                    inspectorVisible = true
-                } else {
-                    inspectorVisible.toggle()
-                }
-            } label: {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 15))
-                    .frame(width: 36, height: 36)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(toolbarInk)
-            .glassEffect(.regular.interactive(), in: .circle)
-            .help(String(localized: "Show or hide the inspector"))
-            .accessibilityLabel(String(localized: "Inspector"))
-            searchField
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.horizontal, 10)
         .frame(height: LibraryPanel.headerHeight)
         .background { WindowDragArea() }
     }
@@ -416,6 +436,8 @@ private struct ToolbarSearchField: NSViewRepresentable {
         field.isBezeled = false
         field.isBordered = false
         field.drawsBackground = false
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         return field
     }
 
@@ -432,10 +454,53 @@ private struct ToolbarSearchField: NSViewRepresentable {
     final class FocusReportingSearchField: NSSearchField {
         var onFocus: (() -> Void)?
 
+        override class var cellClass: AnyClass? {
+            get { Cell.self }
+            set {}
+        }
+
         override func becomeFirstResponder() -> Bool {
             let became = super.becomeFirstResponder()
             if became { onFocus?() }
             return became
+        }
+
+        /// `NSSearchFieldCell` drops the leading search-icon inset when the
+        /// bezel is disabled, placing the field editor over the magnifying glass.
+        final class Cell: NSSearchFieldCell {
+            override func edit(
+                withFrame rect: NSRect,
+                in controlView: NSView,
+                editor textObj: NSText,
+                delegate: Any?,
+                event: NSEvent?
+            ) {
+                super.edit(
+                    withFrame: searchTextRect(forBounds: controlView.bounds),
+                    in: controlView,
+                    editor: textObj,
+                    delegate: delegate,
+                    event: event
+                )
+            }
+
+            override func select(
+                withFrame rect: NSRect,
+                in controlView: NSView,
+                editor textObj: NSText,
+                delegate: Any?,
+                start selStart: Int,
+                length selLength: Int
+            ) {
+                super.select(
+                    withFrame: searchTextRect(forBounds: controlView.bounds),
+                    in: controlView,
+                    editor: textObj,
+                    delegate: delegate,
+                    start: selStart,
+                    length: selLength
+                )
+            }
         }
     }
 
@@ -469,6 +534,7 @@ private struct ToolbarSearchField: NSViewRepresentable {
 /// Also used by the mixed-pair window for its own specimen size.
 struct PreviewSizeControl: View {
     @Binding var size: Double
+    var sliderWidth: CGFloat = 96
 
     /// A continuous slider keeps the system from drawing step tick marks below
     /// the track; the value still snaps to whole points.
@@ -480,7 +546,7 @@ struct PreviewSizeControl: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 5) {
             Text("A")
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(.secondary)
@@ -488,22 +554,22 @@ struct PreviewSizeControl: View {
             Slider(value: roundedSize, in: AppSettings.previewSizeRange)
                 .controlSize(.small)
                 .labelsHidden()
-                .frame(width: 96)
+                .frame(width: sliderWidth)
                 .accessibilityLabel(String(localized: "Preview size"))
                 // Double-clicking the slider returns to the default, as in
                 // many design apps; the context menu offers the same.
                 .simultaneousGesture(TapGesture(count: 2).onEnded { resetSize() })
 
-            HStack(spacing: 3) {
+            HStack(spacing: 2) {
                 PointSizeField(size: $size)
-                    .frame(width: 15, height: 14)
+                    .frame(width: 19, height: 14)
                 Text(verbatim: "pt")
                     .font(.system(size: 10))
             }
-                .foregroundStyle(.secondary)
+            .foregroundStyle(.secondary)
         }
         .frame(height: 20)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 7)
         .padding(.vertical, 8)
         .fixedSize(horizontal: true, vertical: false)
         .glassEffect(.regular, in: .capsule)
@@ -537,6 +603,7 @@ private struct PointSizeField: NSViewRepresentable {
         field.focusRingType = .none
         field.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         field.textColor = .labelColor
+        field.alignment = .right
         field.cell?.usesSingleLineMode = true
         field.cell?.isScrollable = true
         field.delegate = context.coordinator
@@ -611,12 +678,12 @@ private struct PreviewColorsControl: View {
                     SpecimenColorPicker(color: $settings.previewBackgroundColor,
                                         fallback: Color(nsColor: .windowBackgroundColor), title: String(localized: "Background Color"),
                                         counterpart: textSwatch) {
-                        Color.clear.frame(width: 27, height: 36).contentShape(.rect)
+                        Color.clear.frame(width: 24, height: 36).contentShape(.rect)
                     }
                     SpecimenColorPicker(color: $settings.previewTextColor,
                                         fallback: Color(nsColor: .labelColor), title: String(localized: "Text Color"),
                                         counterpart: backgroundSwatch) {
-                        Color.clear.frame(width: 27, height: 36).contentShape(.rect)
+                        Color.clear.frame(width: 24, height: 36).contentShape(.rect)
                     }
                 }
             }
@@ -640,7 +707,7 @@ private struct PreviewColorsControl: View {
 
     private var swatch: some View {
         splitSwatch
-            .frame(width: 54, height: 36)
+            .frame(width: 48, height: 36)
             .contentShape(.capsule)
             .glassEffect(.regular.interactive(), in: .capsule)
     }
@@ -654,7 +721,7 @@ private struct PreviewColorsControl: View {
             Rectangle()
                 .fill(textSwatch)
         }
-        .frame(width: 34, height: 18)
+        .frame(width: 30, height: 18)
         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -703,9 +770,6 @@ private struct Sidebar: View, Equatable {
     @State private var renamedSmartFilterName = ""
     @State private var isSavingCollectionAsTag = false
     @State private var collectionTagName = ""
-    @State private var quickCollectionPulse = 0
-    @State private var favoritesPulse = 0
-    @State private var tagPulses: [String: Int] = [:]
 
     /// The sidebar's labels and icons take the specimen text color. AppKit
     /// lists reset an inherited foreground style, so rows set it themselves.
@@ -737,7 +801,16 @@ private struct Sidebar: View, Equatable {
                 }
                 .padding(.top, 2)
                 .padding(.bottom, 12)
+                // Opening or closing a group fades its rows and slides the
+                // rows below, as a folder's disclosure does.
+                .animation(SidebarMotion.disclosure, value: groupExpansion)
             }
+            // `.never` keeps the bar hidden even when "Show scroll bars" is
+            // set to Always; the sidebar still scrolls with the wheel/trackpad.
+            .scrollIndicators(.never)
+            // The rows' own blur replaces the system's edge effect, which
+            // would draw a visible step under the window buttons.
+            .scrollEdgeEffectHidden(true, for: .top)
             .environment(\.sidebarRowStyle, SidebarRowStyle(
                 ink: sidebarInk,
                 highlighted: viewState.librarySelection,
@@ -755,9 +828,6 @@ private struct Sidebar: View, Equatable {
         .contentShape(Rectangle())
         .simultaneousGesture(WindowDragGesture())
         .allowsWindowActivationEvents(true)
-        .onReceive(NotificationCenter.default.publisher(for: .sidebarAddArrived)) { note in
-            if case .tag(let tag) = note.object as? SidebarAddTarget { tagPulses[tag, default: 0] += 1 }
-        }
         .onChange(of: systemScopesExpanded) { _, expanded in
             // Collapsing while a scope is visible moves the selection to the
             // parent row so the list and the sidebar still agree.
@@ -850,13 +920,12 @@ private struct Sidebar: View, Equatable {
 
     private func sectionRow(
         _ section: LibrarySection,
-        pulse: Int = 0,
         addTarget: SidebarAddTarget? = nil,
         acceptingFamilies perform: (@MainActor @Sendable ([FontFamilyDrag]) -> Bool)? = nil
     ) -> some View {
         let selection = LibrarySelection.section(section)
         return SidebarRow(selection: selection, badge: selectedCount(for: selection), select: { choose(selection) }) {
-            SidebarLabel(title: section.title, icon: section.icon, pulse: pulse)
+            SidebarLabel(title: section.title, icon: section.icon, pulseTarget: addTarget)
         }
         .modifier(FamilyDropTarget(target: addTarget, isSelected: viewState.librarySelection == selection, perform: perform))
     }
@@ -887,6 +956,10 @@ private struct Sidebar: View, Equatable {
             if let filter = catalog.smartFilter(withID: id) { smartFilterRow(filter) }
         case .tag(let tag): tagRow(tag)
         }
+    }
+
+    private var groupExpansion: [Bool] {
+        [systemScopesExpanded, foldersExpanded, smartFiltersExpanded, tagsExpanded]
     }
 
     private var outline: SidebarOutline {
@@ -1009,6 +1082,7 @@ private struct Sidebar: View, Equatable {
             Text(title)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(sidebarMutedInk)
+                .progressiveTopBlur(from: .window, height: ProgressiveBlur.sidebarBand)
             Spacer(minLength: 0)
             headerControls(content: controls)
         }
@@ -1060,7 +1134,7 @@ private struct Sidebar: View, Equatable {
     private func tagRow(_ tag: String) -> some View {
         let selection = LibrarySelection.tag(tag)
         return SidebarRow(selection: selection, badge: selectedCount(for: selection), select: { choose(selection) }) {
-            SidebarLabel(title: tag, icon: .symbol("tag"), pulse: tagPulses[tag] ?? 0)
+            SidebarLabel(title: tag, icon: .symbol("tag"), pulseTarget: .tag(tag))
         }
         .modifier(FamilyDropTarget(target: .tag(tag), isSelected: viewState.librarySelection == selection) {
             dropFamilies($0, onTag: tag)
@@ -1075,13 +1149,10 @@ private struct Sidebar: View, Equatable {
     /// Starring happens on a font row, away from the sidebar, so the row
     /// acknowledges each font it receives the way the Quick Collection does.
     private var favoritesRow: some View {
-        sectionRow(.favorites, pulse: favoritesPulse, addTarget: .favorites) { drops in
+        sectionRow(.favorites, addTarget: .favorites) { drops in
             let added = droppedFamilies(drops).filter { !catalog.isFavorite($0) }
             catalog.setFavorite(true, families: added)
             return !drops.isEmpty
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .sidebarAddArrived)) { note in
-            if note.object as? SidebarAddTarget == .favorites { favoritesPulse += 1 }
         }
     }
 
@@ -1107,16 +1178,11 @@ private struct Sidebar: View, Equatable {
     /// The Quick Collection row: candidates are added from a font row's
     /// context menu, then kept as a tag or cleared from here.
     private var quickCollectionRow: some View {
-        sectionRow(.quickCollection, pulse: quickCollectionPulse, addTarget: .quickCollection) { drops in
+        sectionRow(.quickCollection, addTarget: .quickCollection) { drops in
             let added = droppedFamilies(drops).filter { !catalog.isInQuickCollection($0) }
             catalog.setInQuickCollection(true, families: added)
             return !drops.isEmpty
         }
-            // Adding happens away from the sidebar, so the row acknowledges
-            // what it received when the flying font lands.
-            .onReceive(NotificationCenter.default.publisher(for: .sidebarAddArrived)) { note in
-                if note.object as? SidebarAddTarget == .quickCollection { quickCollectionPulse += 1 }
-            }
             .contextMenu {
                 Button(String(localized: "Save as Tag…")) {
                     collectionTagName = ""
@@ -1277,9 +1343,9 @@ private struct Sidebar: View, Equatable {
         title: String
     ) -> some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                isExpanded.wrappedValue.toggle()
-            }
+            // The group's rows animate from the expansion flags below:
+            // an @AppStorage write drops this transaction.
+            isExpanded.wrappedValue.toggle()
         } label: {
             Image(systemName: isExpanded.wrappedValue ? "chevron.down" : "chevron.right")
                 .frame(width: 24, height: 24)
@@ -1366,10 +1432,14 @@ struct FontLibraryView: View, Equatable {
             && lhs.panelOwner === rhs.panelOwner && lhs.headerInset == rhs.headerInset
     }
     @Environment(AppSettings.self) private var settings
+    @EnvironmentObject private var mixedPairDraft: MixedPairDraft
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.undoManager) private var environmentUndoManager
-    @FocusState private var listFocused: Bool
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.activationTint) private var activationTint
+    @Environment(\.isColumnRevealing) private var isColumnRevealing
+    @State private var bottomInset: CGFloat = 0
     /// The destination whose list has finished its fade-in.
     @State private var revealedSelection: LibrarySelection?
     /// Moves the rows when a filter or the preview text hides or shows fonts.
@@ -1492,6 +1562,12 @@ struct FontLibraryView: View, Equatable {
         }
     }
 
+    private var tableAppearance: NSAppearance? {
+        settings.previewBackgroundColor.flatMap {
+            NSAppearance(named: $0.specimenColorScheme == .dark ? .darkAqua : .aqua)
+        }
+    }
+
     @ViewBuilder
     private var presentedContent: some View {
         if let output = viewState.presentedOutput {
@@ -1500,66 +1576,65 @@ struct FontLibraryView: View, Equatable {
             } else if output.families.isEmpty {
                 emptyState(output: output)
             } else {
-                List(selection: familySelection) {
-                    ForEach(viewState.rows(for: output, expanded: expandedFamilyIDs, styles: styleListFamilyIDs).entries) { row in
+                let rows = viewState.rows(for: output, expanded: expandedFamilyIDs, styles: styleListFamilyIDs)
+                let noSimilar = similarityContext != nil
+                    && output.ids.allSatisfy { $0 == similarityContext?.anchor.familyID }
+                LibraryTableView(
+                    rowIDs: rows.ids,
+                    datasetID: viewState.presentedRequest?.selection,
+                    selection: familySelection,
+                    viewState: viewState,
+                    rowMotion: rowMotion,
+                    topInset: headerInset,
+                    bottomInset: similarityContext == nil ? bottomInset : 0,
+                    appearance: tableAppearance,
+                    hidesSelectionHighlight: selectionTint != nil,
+                    isEmphasized: selectionTint == nil,
+                    footerNote: noSimilar ? String(localized: "No similar fonts found.") : nil,
+                    fixedHeight: { index in
+                        FontLibraryRowLayout.height(
+                            for: rows.entries[index],
+                            previewSize: settings.previewSize,
+                            expanded: expandedFamilyIDs,
+                            styles: styleListFamilyIDs
+                        )
+                    },
+                    topRowInset: { rows.entries[$0].isStyle ? 0 : 4 },
+                    bottomRowInset: { continuesStyleGroup(rows.entries[$0]) ? 0 : 4 },
+                    showsBottomSeparator: { index in
+                        index < rows.entries.count - 1 && !continuesStyleGroup(rows.entries[index])
+                    },
+                    makeRowView: { index in
+                        let row = rows.entries[index]
                         FontLibraryRowContent(
                             row: row,
                             familyContent: { familyRowView($0, among: output.families) },
                             styleContent: { styleRowView(family: $0, face: $1, isLast: $2) }
                         )
-                        .frame(height: FontLibraryRowLayout.height(
-                            for: row, previewSize: settings.previewSize,
-                            expanded: expandedFamilyIDs, styles: styleListFamilyIDs
-                        ), alignment: .topLeading)
-                        .tag(row.id)
-                        // Dragged into another app, a row drops the font's
-                        // name, in the form chosen in Settings.
-                        .itemProvider { dragItem(for: row) }
-                        .background {
-                            AddFeedbackSource(rowID: row.id)
-                        }
-                        .listRowSeparator(row.isStyle ? .hidden : .automatic, edges: .top)
-                        .listRowSeparator(continuesStyleGroup(row) ? .hidden : .automatic, edges: .bottom)
-                        .listRowInsets(.top, row.isStyle ? 0 : nil)
-                        .listRowInsets(.bottom, continuesStyleGroup(row) ? 0 : nil)
+                        .background { AddFeedbackSource(rowID: row.id) }
+                        .environment(\.activationTint, activationTint)
+                        .environment(\.isColumnRevealing, isColumnRevealing)
+                        .specimenColorScheme(for: settings.previewBackgroundColor)
+                    },
+                    makeContextMenu: { ids in
+                        fontContextMenu(for: ids, among: output.families)
+                            .environment(catalog)
+                    },
+                    onDoubleClickRow: { index in
+                        toggleExpanded(rows.entries[index].family)
+                    },
+                    pasteboardWriterForRow: { index in
+                        pasteboardWriter(for: rows.entries[index])
+                    },
+                    onSpace: {
+                        quickLook.toggle(catalog: catalog, viewState: viewState, settings: settings)
+                    },
+                    onEscape: {
+                        guard quickLook.isVisible else { return false }
+                        quickLook.close()
+                        return true
                     }
-                    if let similarityContext,
-                       output.ids.allSatisfy({ $0 == similarityContext.anchor.familyID }) {
-                        Text(String(localized: "No similar fonts found."))
-                            .foregroundStyle(.secondary)
-                            .padding()
-                            .selectionDisabled()
-                    }
-                }
-                // A destination change replaces the dataset, rather than
-                // inserting hundreds of rows into the previous native list.
-                .id(viewState.presentedRequest?.selection)
-                .contextMenu(forSelectionType: FontFamily.ID.self) { ids in
-                    fontContextMenu(for: ids, among: output.families)
-                }
-                .scrollContentBackground(.hidden)
-                .listStyle(.inset)
-                .environment(\.controlActiveState, .key)
-                .background(LibraryTableProbe(state: rowMotion, viewState: viewState, rowIDs: visibleIDs,
-                                              topInset: headerInset))
-                .focused($listFocused)
-                // Space toggles Quick Look as in Finder; the panel follows the
-                // selection, so the arrow keys keep moving through the list.
-                .onKeyPress(.space) {
-                    quickLook.toggle(catalog: catalog, viewState: viewState, settings: settings)
-                    return .handled
-                }
-                .onKeyPress(.escape) {
-                    guard quickLook.isVisible else { return .ignored }
-                    quickLook.close()
-                    return .handled
-                }
-                .simultaneousGesture(TapGesture().onEnded {
-                    // A click into a field in a row, such as an axis value,
-                    // has already given it the keyboard; don't take it back.
-                    if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.isFieldEditor { return }
-                    listFocused = true
-                })
+                )
             }
         } else {
             Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1634,9 +1709,10 @@ struct FontLibraryView: View, Equatable {
             }
         }
         // The central list owns the editor; similarity shares its text.
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .overlay(alignment: .bottom) {
             if similarityContext == nil {
                 previewTextEditor
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bottomInset = $0 }
             }
         }
         // Labels, icons, and the editor follow the canvas: a light background
@@ -1839,17 +1915,20 @@ struct FontLibraryView: View, Equatable {
         }
     }
 
-    /// The drag item of a row: its font's name as plain text for other apps,
-    /// and its family for the sidebar's Favorites, Quick Collection and tags.
-    /// The list drags each selected row with its own item.
-    private func dragItem(for row: FontLibraryRow) -> NSItemProvider {
+    /// The pasteboard writer of a row: its font's name as plain text for other
+    /// apps, and its family for the sidebar's Favorites, Quick Collection and
+    /// tags. The table drags each selected row with its own item.
+    private func pasteboardWriter(for row: FontLibraryRow) -> NSPasteboardItem {
         let text: String
         switch row {
         case .family(let family): text = settings.dragNameFormat.text(for: family)
         case .style(let family, let face, _): text = settings.dragNameFormat.text(for: family, face: face)
         }
-        let provider = NSItemProvider(object: text as NSString)
-        provider.register(FontFamilyDrag(familyIDs: [row.family.id], selectionIDs: [row.id]))
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        if let data = try? JSONEncoder().encode(FontFamilyDrag(familyIDs: [row.family.id], selectionIDs: [row.id])) {
+            item.setData(data, forType: NSPasteboard.PasteboardType(UTType.typeCaseFontFamily.identifier))
+        }
 
         let family = row.family
         let face: FontFace?
@@ -1871,7 +1950,7 @@ struct FontLibraryView: View, Equatable {
                 backgroundColor: background, textColor: ink
             )
         }
-        return provider
+        return item
     }
 
     /// The Mixed Fonts list's selection holds pair ids only.
@@ -1894,58 +1973,74 @@ struct FontLibraryView: View, Equatable {
     private func mixedPairsContent(pairs: [FontPair]) -> some View {
         if pairs.isEmpty {
             mixedEmptyState
+                .padding(.bottom, similarityContext == nil ? bottomInset : 0)
         } else {
-            List(selection: mixedPairSelection) {
-                ForEach(pairs) { pair in
+            let rowIDs = pairs.map(\.selectionID)
+            let rowHeight = 6 + FontLibraryRowLayout.familyHeadingHeight + 10 + settings.previewSize * 1.5 + 6
+            LibraryTableView(
+                rowIDs: rowIDs,
+                datasetID: viewState.presentedRequest?.selection,
+                selection: mixedPairSelection,
+                viewState: viewState,
+                rowMotion: rowMotion,
+                topInset: headerInset,
+                bottomInset: similarityContext == nil ? bottomInset : 0,
+                appearance: tableAppearance,
+                hidesSelectionHighlight: selectionTint != nil,
+                isEmphasized: selectionTint == nil,
+                footerNote: nil,
+                fixedHeight: { _ in rowHeight },
+                topRowInset: { _ in 4 },
+                bottomRowInset: { _ in 4 },
+                showsBottomSeparator: { $0 < pairs.count - 1 },
+                makeRowView: { index in
+                    let pair = pairs[index]
                     mixedPairRow(pair)
                         .equatable()
-                        .tag(pair.selectionID)
                         .background { AddFeedbackSource(rowID: pair.selectionID) }
+                        .environment(\.isColumnRevealing, isColumnRevealing)
+                        .specimenColorScheme(for: settings.previewBackgroundColor)
+                },
+                makeContextMenu: { ids in
+                    mixedPairContextMenu(for: ids, among: pairs)
+                        .environmentObject(mixedPairDraft)
+                },
+                onSpace: {
+                    quickLook.toggle(catalog: catalog, viewState: viewState, settings: settings)
+                },
+                onEscape: {
+                    guard quickLook.isVisible else { return false }
+                    quickLook.close()
+                    return true
                 }
-            }
-            // Like the font list, the menu belongs to the List so secondary-click
-            // does not outline the row.
-            .contextMenu(forSelectionType: FontFamily.ID.self) { ids in
-                let targets = pairs.filter { ids.contains($0.selectionID) }
-                Button(String(localized: "Quick Look")) {
-                    if !ids.isSubset(of: viewState.selection) { viewState.selection = ids }
-                    quickLook.show(catalog: catalog, viewState: viewState, settings: settings)
-                }
-                .disabled(targets.isEmpty)
-                if let pair = targets.first, targets.count == 1 {
-                    EditMixedPairButton(pair: pair)
-                    EditMixedPairButton(pair: pair, duplicate: true)
-                }
-                Button(String(localized: "Export for Adobe…")) {
-                    adobeExportPair = targets.first
-                }
-                .disabled(targets.count != 1)
-                Divider()
-                Button(targets.count > 1 ? String(localized: "Delete \(targets.count) Pairs") : String(localized: "Delete"), role: .destructive) {
-                    targets.forEach(deleteMixedPair)
-                }
-                .disabled(targets.isEmpty)
-            }
-            .scrollContentBackground(.hidden)
-            .listStyle(.inset)
-            .environment(\.controlActiveState, .key)
-            .focused($listFocused)
-            .background(LibraryTableProbe(state: rowMotion, viewState: viewState, rowIDs: visibleIDs,
-                                              topInset: headerInset))
-            .onKeyPress(.space) {
-                quickLook.toggle(catalog: catalog, viewState: viewState, settings: settings)
-                return .handled
-            }
-            .onKeyPress(.escape) {
-                guard quickLook.isVisible else { return .ignored }
-                quickLook.close()
-                return .handled
-            }
-            .simultaneousGesture(TapGesture().onEnded { listFocused = true })
+            )
             .sheet(item: $adobeExportPair) { pair in
                 AdobeCompositeExportView(pair: pair, catalog: catalog)
             }
         }
+    }
+
+    @ViewBuilder
+    private func mixedPairContextMenu(for ids: Set<FontFamily.ID>, among pairs: [FontPair]) -> some View {
+        let targets = pairs.filter { ids.contains($0.selectionID) }
+        Button(String(localized: "Quick Look")) {
+            if !ids.isSubset(of: viewState.selection) { viewState.selection = ids }
+            quickLook.show(catalog: catalog, viewState: viewState, settings: settings)
+        }
+        .disabled(targets.isEmpty)
+        if let pair = targets.first, targets.count == 1 {
+            EditMixedPairButton(pair: pair, open: { openWindow(id: MixedPairWindow.id) })
+            EditMixedPairButton(pair: pair, duplicate: true, open: { openWindow(id: MixedPairWindow.id) })
+        }
+        Button(String(localized: "Export for Adobe…")) {
+            adobeExportPair = targets.first
+        }
+        .disabled(targets.count != 1)
+        Divider()
+        Button(targets.count > 1 ? String(localized: "Delete \(targets.count) Pairs") : String(localized: "Delete"), role: .destructive) {
+            targets.forEach(deleteMixedPair)
+        }
+        .disabled(targets.isEmpty)
     }
 
     private func mixedPairRow(_ pair: FontPair) -> MixedPairRow {
@@ -2123,6 +2218,7 @@ struct FontLibraryView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, similarityContext == nil ? bottomInset : 0)
     }
 
     private var filterSummary: String {
@@ -2220,7 +2316,15 @@ struct FontLibraryView: View, Equatable {
     /// family row, so the selection stays on what the user was looking at.
     private func toggleExpanded(_ family: FontFamily) {
         guard expandedFamilyIDs.contains(family.id) else {
-            expandedFamilyIDs.insert(family.id)
+            // Decide between the style list and the axes panel before the
+            // row opens. Opening first would draw the row at its collapsed
+            // height and then snap it shut over the arriving style rows.
+            Task {
+                let showsStyles = await showsStyleList(for: family)
+                guard !expandedFamilyIDs.contains(family.id) else { return }
+                if showsStyles { styleListFamilyIDs.insert(family.id) }
+                expandedFamilyIDs.insert(family.id)
+            }
             return
         }
         let styleIDs = Set(family.faces.map { StyleSelectionID.make(familyID: family.id, face: $0) })
@@ -2230,17 +2334,17 @@ struct FontLibraryView: View, Equatable {
         }
         expandedFamilyIDs.remove(family.id)
     }
-}
 
-private extension View {
-    /// Double-clicking a row's text or specimen toggles its styles. The row's
-    /// buttons stay outside it, so double-clicking the star or an activation
-    /// button only toggles that button.
-    func togglesOnDoubleClick(_ action: @escaping () -> Void) -> some View {
-        contentShape(.rect)
-            // Let the List select on the first click without waiting for the
-            // double-click recognizer to fail.
-            .simultaneousGesture(TapGesture(count: 2).onEnded { action() })
+    /// Mirrors the row's own choice: a family shows its styles unless every
+    /// face is an instance of a variable font. The lookups are cached, so the
+    /// row repeats them without reading the files again.
+    private func showsStyleList(for family: FontFamily) async -> Bool {
+        guard let previewFace = family.previewFace,
+              await catalog.variableInfo(for: previewFace) != nil else { return true }
+        for face in family.faces where await catalog.variableInfo(for: face) == nil {
+            return true
+        }
+        return false
     }
 }
 
@@ -2630,148 +2734,6 @@ final class LibraryMotionStage: NSView {
     }
 }
 
-/// Finds the list's table among the views around the list.
-struct LibraryTableProbe: NSViewRepresentable {
-    let state: LibraryRowMotionState
-    let viewState: LibraryViewState
-    let rowIDs: [FontFamily.ID]
-    let topInset: CGFloat
-
-    func makeNSView(context: Context) -> Probe {
-        let probe = Probe()
-        probe.state = state
-        probe.viewState = viewState
-        probe.rowIDs = rowIDs
-        probe.topInset = topInset
-        return probe
-    }
-
-    func updateNSView(_ probe: Probe, context: Context) {
-        probe.state = state
-        probe.viewState = viewState
-        probe.rowIDs = rowIDs
-        probe.topInset = topInset
-        probe.find()
-        probe.scheduleFocusUpdate()
-    }
-
-    final class Probe: NSView {
-        weak var state: LibraryRowMotionState?
-        weak var viewState: LibraryViewState?
-        var rowIDs: [FontFamily.ID] = []
-        var topInset: CGFloat = 0
-        private weak var insetScroll: NSScrollView?
-        private weak var observedTable: NSTableView?
-        private var focusUpdatePending = false
-
-        private func observe(_ table: NSTableView) {
-            guard observedTable !== table else { return }
-            NotificationCenter.default.removeObserver(self)
-            observedTable = table
-            NotificationCenter.default.addObserver(self, selector: #selector(selectionChanged),
-                name: NSTableView.selectionDidChangeNotification, object: table)
-            scheduleFocusUpdate()
-        }
-
-        @objc private func selectionChanged(_ notification: Notification) {
-            scheduleFocusUpdate()
-        }
-
-        // SwiftUI's selection binding and AppKit's notification may arrive in
-        // either order. Read both together after this event has been handled.
-        func scheduleFocusUpdate() {
-            guard !focusUpdatePending else { return }
-            focusUpdatePending = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.focusUpdatePending = false
-                guard self.window != nil, let table = self.observedTable,
-                      table.window === self.window else { return }
-                self.configureInsets(of: table)
-                guard table.numberOfRows == self.rowIDs.count else { return }
-                self.viewState?.focusNativeSelection(row: table.selectedRow,
-                    selectedRows: table.selectedRowIndexes, rowIDs: self.rowIDs)
-            }
-        }
-
-        /// A native List can keep its clip origin at zero even when SwiftUI
-        /// content margins reserve space. Configure both the inset and the
-        /// initial origin, so the first row rests below the overlaid header.
-        private func configureInsets(of table: NSTableView) {
-            guard let scroll = table.enclosingScrollView else { return }
-            // The viewport reaches behind the header; its scroller does not.
-            // Overlay style avoids reserving an opaque gutter beside the list.
-            if scroll.scrollerStyle != .overlay { scroll.scrollerStyle = .overlay }
-            scroll.drawsBackground = false
-            if abs(scroll.scrollerInsets.top - topInset) > 0.5 {
-                var scrollerInsets = scroll.scrollerInsets
-                scrollerInsets.top = topInset
-                scroll.scrollerInsets = scrollerInsets
-            }
-            let isNewScroll = insetScroll !== scroll
-            let previousInset = scroll.contentInsets.top
-            guard isNewScroll || abs(previousInset - topInset) > 0.5 else { return }
-            insetScroll = scroll
-            let clip = scroll.contentView
-            var origin = clip.bounds.origin
-            let wasAtTop = origin.y <= -previousInset + 0.5
-            scroll.automaticallyAdjustsContentInsets = false
-            var insets = scroll.contentInsets
-            insets.top = topInset
-            scroll.contentInsets = insets
-            // Keep the content's screen position when the header inset changes.
-            // Only a list already at the top should be returned to the top.
-            origin.y = wasAtTop ? -topInset : origin.y + previousInset - topInset
-            var proposed = clip.bounds
-            proposed.origin = origin
-            clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
-            scroll.reflectScrolledClipView(clip)
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            find()
-        }
-
-        override func layout() {
-            super.layout()
-            find()
-            // Width animation does not change selection. Avoid queueing a
-            // selection-set scan on every layout pass; native selection
-            // notifications and data updates already schedule reconciliation.
-            if let table = observedTable { configureInsets(of: table) }
-        }
-
-        /// The table whose scroll view covers the middle of the probe, which
-        /// sits behind the list. The list's scroll view spans the window,
-        /// under the sidebar too; the sidebar's own table does not reach
-        /// the list's middle.
-        func find() {
-            guard let state, let window, frame.width > 0 else { return }
-            let area = convert(bounds, to: nil)
-            let middle = NSPoint(x: area.midX, y: area.midY)
-            if let table = state.table, table.window === window,
-               let scroll = table.enclosingScrollView,
-               scroll.convert(scroll.bounds, to: nil).contains(middle) {
-                observe(table)
-                return
-            }
-            guard let content = window.contentView else { return }
-            var pending = [content]
-            while let view = pending.popLast() {
-                if let table = view as? NSTableView, let scroll = table.enclosingScrollView {
-                    if scroll.convert(scroll.bounds, to: nil).contains(middle) {
-                        state.table = table
-                        observe(table)
-                        return
-                    }
-                }
-                pending.append(contentsOf: view.subviews)
-            }
-        }
-    }
-}
-
 /// Fades and blurs a row out, or brings it into focus. List cells update
 /// with animations disabled, so a fading row works out each frame from the
 /// time; every other row keeps its clock paused. The structure stays the
@@ -3036,7 +2998,6 @@ private struct FontFamilyRow: View, Equatable {
                 // Only the SwiftUI-drawn text blurs under the toolbar; the
                 // row's buttons are AppKit controls the shader cannot draw.
                 .progressiveTopBlur(from: .libraryList, height: ProgressiveBlur.listBand)
-                .togglesOnDoubleClick(toggleExpanded)
                 Button {
                     toggleFavorite()
                 } label: {
@@ -3074,23 +3035,19 @@ private struct FontFamilyRow: View, Equatable {
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, leadsStyleRows ? 4 : 6)
+        // The veil fills the whole table row, even when the heading is a
+        // little shorter than the row height reserved for it; otherwise a
+        // gap shows between the family and its first style.
+        .frame(maxHeight: .infinity, alignment: .top)
         .background {
             if isSelected, leadsStyleRows, let groupVeilColor {
-                // The table keeps a small gap below every row; the veil runs
-                // past it to meet the first style row's.
                 StyleGroupVeil(roundsTop: true, roundsBottom: false)
                     .fill(groupVeilColor)
-                    .padding(.bottom, -StyleGroupVeil.rowGapOverlap)
             } else if isSelected, let selectionTint {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(selectionTint.opacity(0.22))
             }
         }
-        // Use the same row-sized highlight for every specimen palette.
-        .background(TableRowEmphasisConfigurator(
-            isEmphasized: selectionTint == nil,
-            hidesSelectionHighlight: selectionTint != nil
-        ))
         .contentShape(.rect)
         .help(isExpanded ? String(localized: "Double-click to hide styles") : String(localized: "Double-click to show styles"))
         // Double-clicking has no VoiceOver equivalent; the action names it.
@@ -3110,7 +3067,6 @@ private struct FontFamilyRow: View, Equatable {
         )
         .frame(maxWidth: .infinity, alignment: .leading)
         .progressiveTopBlur(from: .libraryList, height: ProgressiveBlur.listBand)
-        .togglesOnDoubleClick(toggleExpanded)
     }
 
     /// A family is adjusted on its axes when every style is an instance of a
@@ -3181,10 +3137,6 @@ private struct FontFamilyRow: View, Equatable {
 /// A selection veil that can leave its top or bottom square, so a family row
 /// and its style rows join into one block.
 private struct StyleGroupVeil: Shape {
-    /// How far the family row's veil reaches below the row to cover the
-    /// table's gap before the first style row.
-    static let rowGapOverlap: CGFloat = 6
-
     let roundsTop: Bool
     let roundsBottom: Bool
 
@@ -3284,7 +3236,6 @@ private struct FontStyleRow: View, Equatable {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .progressiveTopBlur(from: .libraryList, height: ProgressiveBlur.listBand)
-                    .togglesOnDoubleClick(toggleExpanded)
             }
             FontPreviewText(
                 text: previewText,
@@ -3297,7 +3248,6 @@ private struct FontStyleRow: View, Equatable {
             )
             .frame(maxWidth: .infinity, alignment: .leading)
             .progressiveTopBlur(from: .libraryList, height: ProgressiveBlur.listBand)
-            .togglesOnDoubleClick(toggleExpanded)
         }
         .padding(.leading, 12 + Self.indent)
         .padding(.trailing, 12)
@@ -3320,10 +3270,6 @@ private struct FontStyleRow: View, Equatable {
                 }
             }
         }
-        .background(TableRowEmphasisConfigurator(
-            isEmphasized: selectionTint == nil,
-            hidesSelectionHighlight: selectionTint != nil
-        ))
         .contentShape(.rect)
         .help(String(localized: "Double-click to hide styles"))
     }
@@ -3334,91 +3280,6 @@ private struct FontStyleRow: View, Equatable {
         family.source == .local && family.isManaged
             ? FontSource.system.managementHint
             : family.source.managementHint
-    }
-}
-
-/// Uses AppKit's native selection paint: gray in the sidebar, emphasized in
-/// the font list. While a custom canvas color is set the system paint is
-/// suppressed, so the row's own veil is the only selection mark.
-struct TableRowEmphasisConfigurator: NSViewRepresentable {
-    var isEmphasized = false
-    var hidesSelectionHighlight = false
-
-    func makeNSView(context: Context) -> Probe {
-        let view = Probe()
-        view.isEmphasized = isEmphasized
-        view.hidesSelectionHighlight = hidesSelectionHighlight
-        return view
-    }
-
-    func updateNSView(_ view: Probe, context: Context) {
-        view.isEmphasized = isEmphasized
-        view.hidesSelectionHighlight = hidesSelectionHighlight
-        view.attach()
-    }
-
-    static func dismantleNSView(_ view: Probe, coordinator: ()) {
-        view.observations = []
-    }
-
-    final class Probe: NSView {
-        var isEmphasized = false
-        var hidesSelectionHighlight = false
-        weak var observedRow: NSTableRowView?
-        var observations: [NSKeyValueObservation] = []
-        private var systemSelectionStyle: NSTableView.SelectionHighlightStyle?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            attach()
-        }
-
-        override func viewDidMoveToSuperview() {
-            super.viewDidMoveToSuperview()
-            attach()
-        }
-
-        func attach() {
-            var ancestor = superview
-            while let current = ancestor {
-                if let row = current as? NSTableRowView {
-                    if observedRow !== row {
-                        observations = []
-                        observedRow = row
-                        systemSelectionStyle = nil
-                        // Observe the actual properties rather than only selection
-                        // notifications: AppKit also updates them on focus changes
-                        // and may restore its own highlight when the row changes.
-                        observations = [\.isEmphasized, \.isSelected].map { keyPath in
-                            row.observe(keyPath, options: [.new]) { [weak self] row, _ in
-                                MainActor.assumeIsolated { self?.apply(to: row) }
-                            }
-                        }
-                    }
-                    apply(to: row)
-                    return
-                }
-                ancestor = current.superview
-            }
-            observations = []
-            observedRow = nil
-        }
-
-        private func apply(to row: NSTableRowView) {
-            if hidesSelectionHighlight {
-                if systemSelectionStyle == nil { systemSelectionStyle = row.selectionHighlightStyle }
-                if row.selectionHighlightStyle != .none { row.selectionHighlightStyle = .none }
-            } else if let style = systemSelectionStyle, row.selectionHighlightStyle != style {
-                row.selectionHighlightStyle = style
-                systemSelectionStyle = nil
-            }
-            if row.isEmphasized != isEmphasized { row.isEmphasized = isEmphasized }
-            // The selection already shows what a right-click acts on, so the
-            // list draws no ring around the clicked rows.
-            if let table = row.superview as? NSTableView {
-                ContextMenuHighlight.hide(in: table)
-            }
-        }
     }
 }
 
@@ -3481,7 +3342,6 @@ private struct VariableAxesPanel: View {
                 cachesSingleLine: true
             )
             .frame(maxWidth: .infinity, alignment: .leading)
-            .togglesOnDoubleClick(toggleExpanded)
 
             HStack(spacing: 8) {
                 if axes.instances.count > 1 {
@@ -4228,20 +4088,27 @@ private struct SidebarLabel: View {
     @Environment(AppSettings.self) private var settings
     let title: String
     let icon: SourceIcon
-    /// Each increment briefly bounces the icon and draws it in the full label
-    /// color, so the row shows that something just arrived in it.
-    var pulse = 0
+    /// The row fonts can be added to. Each arrival there briefly bounces
+    /// the icon and draws it in the full label color, so the row shows that
+    /// something just arrived in it.
+    var pulseTarget: SidebarAddTarget?
     @State private var isPulsing = false
+
+    /// Read here rather than handed down: the sidebar's rows are built
+    /// lazily and never see a count their parent passes them change.
+    private var pulse: Int {
+        pulseTarget.map { SidebarArrivals.shared.count(for: $0) } ?? 0
+    }
 
     init(title: String, systemImage: String) {
         self.title = title
         self.icon = .symbol(systemImage)
     }
 
-    init(title: String, icon: SourceIcon, pulse: Int = 0) {
+    init(title: String, icon: SourceIcon, pulseTarget: SidebarAddTarget? = nil) {
         self.title = title
         self.icon = icon
-        self.pulse = pulse
+        self.pulseTarget = pulseTarget
     }
 
     private var ink: Color {
@@ -4274,7 +4141,8 @@ private struct SidebarLabel: View {
 }
 
 /// Lets a sidebar row take font rows dragged from the library. While a drag
-/// hovers over it, the whole row is shaded in the shape of its selection.
+/// hovers over it, the whole row is shaded in the shape of its selection, and
+/// dropping draws the card into the row's icon.
 /// Without an action the row is unchanged.
 private struct FamilyDropTarget: ViewModifier {
     @Environment(AppSettings.self) private var settings
@@ -4282,6 +4150,14 @@ private struct FamilyDropTarget: ViewModifier {
     var isSelected = false
     let perform: (@MainActor @Sendable ([FontFamilyDrag]) -> Bool)?
     @State private var isTargeted = false
+    @State private var isCatching = false
+    @State private var dropPulse = 0
+
+    private var highlightOpacity: Double {
+        if isCatching { return isSelected ? 0.14 : 0.22 }
+        if isTargeted && !isSelected { return 0.14 }
+        return 0
+    }
 
     func body(content: Content) -> some View {
         if let perform {
@@ -4291,19 +4167,142 @@ private struct FamilyDropTarget: ViewModifier {
                     // selected row; shading it again would double the fill.
                     RoundedRectangle(cornerRadius: SidebarRowStyle.cornerRadius, style: .continuous)
                         .fill((settings.previewTextColor ?? Color(nsColor: .labelColor))
-                            .opacity(isTargeted && !isSelected ? 0.14 : 0))
-                        .animation(.easeOut(duration: 0.12), value: isTargeted)
+                            .opacity(highlightOpacity))
+                        .animation(
+                            .easeOut(duration: isCatching ? 0.08 : (isTargeted ? 0.12 : 0.26)),
+                            value: highlightOpacity
+                        )
                         // The row is also where fonts added to it fly to.
                         .background { if let target { SidebarAddAnchor(target: target) } }
                         .padding(.horizontal, SidebarRowStyle.inset)
                 }
-                .onDrop(of: [.typeCaseFontFamily], delegate: FontFamilyDropDelegate(
-                    isTargeted: $isTargeted,
-                    dropped: target.map { target in { AddFeedback.absorbDrop(into: target) } },
-                    perform: { drops in perform(drops) }
-                ))
+                .overlay {
+                    FamilyDropReceiver(isTargeted: $isTargeted) { drops, cardScreenRect in
+                        isTargeted = false
+                        dropPulse += 1
+                        if let target {
+                            AddFeedback.absorbDrop(into: target, from: cardScreenRect)
+                        }
+                        _ = perform(drops)
+                    }
+                    .padding(.horizontal, SidebarRowStyle.inset)
+                }
+                .task(id: dropPulse) {
+                    guard dropPulse > 0 else { return }
+                    isCatching = true
+                    try? await Task.sleep(for: .seconds(0.11))
+                    guard !Task.isCancelled else { return }
+                    isCatching = false
+                }
+                .onDisappear {
+                    isTargeted = false
+                    isCatching = false
+                }
         } else {
             content
+        }
+    }
+}
+
+/// AppKit dragging destination for sidebar rows: suppresses the system's own
+/// drop animation and hands the card's exact screen frame to `AddFeedback`,
+/// which draws it into the row's icon. Inactive (`hitTest == nil`) whenever
+/// no font drag is in flight.
+private struct FamilyDropReceiver: NSViewRepresentable {
+    @Binding var isTargeted: Bool
+    let onDrop: @MainActor ([FontFamilyDrag], NSRect?) -> Void
+
+    func makeNSView(context: Context) -> DropView {
+        let view = DropView()
+        view.onTargetedChange = { targeted in
+            if isTargeted != targeted { isTargeted = targeted }
+        }
+        view.onDrop = onDrop
+        return view
+    }
+
+    func updateNSView(_ view: DropView, context: Context) {
+        view.onTargetedChange = { targeted in
+            if isTargeted != targeted { isTargeted = targeted }
+        }
+        view.onDrop = onDrop
+    }
+
+    final class DropView: NSView {
+        private static let dragType = NSPasteboard.PasteboardType(UTType.typeCaseFontFamily.identifier)
+        var onTargetedChange: ((Bool) -> Void)?
+        var onDrop: (@MainActor ([FontFamilyDrag], NSRect?) -> Void)?
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            registerForDraggedTypes([Self.dragType])
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            FontRowDragImage.isDragging ? super.hitTest(point) : nil
+        }
+
+        private func accepts(_ sender: any NSDraggingInfo) -> Bool {
+            sender.draggingPasteboard.types?.contains(Self.dragType) == true
+        }
+
+        override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+            guard accepts(sender) else { return [] }
+            sender.animatesToDestination = false
+            if let window { AddFeedback.prepareForDrop(in: window) }
+            onTargetedChange?(true)
+            return .copy
+        }
+
+        override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+            guard accepts(sender) else { return [] }
+            sender.animatesToDestination = false
+            return .copy
+        }
+
+        override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+            if let window { AddFeedback.cancelDrop(in: window) }
+            onTargetedChange?(false)
+        }
+
+        override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+            accepts(sender)
+        }
+
+        override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+            let items = sender.draggingPasteboard.pasteboardItems ?? []
+            let drops: [FontFamilyDrag] = items.compactMap { item in
+                guard let data = item.data(forType: Self.dragType) else { return nil }
+                return try? JSONDecoder().decode(FontFamilyDrag.self, from: data)
+            }
+            guard !drops.isEmpty else {
+                onTargetedChange?(false)
+                return false
+            }
+
+            // Where the card is drawn right now, in screen coordinates. It
+            // is the one item with a real frame (the others are 1×1, see
+            // `FontRowDragImage`). Asked for this view instead, AppKit hands
+            // over no items at all; `draggedImageLocation` is the origin of
+            // the whole drag image, not of the card.
+            var cardScreenRect: NSRect?
+            sender.animatesToDestination = false
+            sender.enumerateDraggingItems(
+                options: [],
+                for: nil,
+                classes: [NSPasteboardItem.self],
+                searchOptions: [:]
+            ) { item, _, _ in
+                let frame = item.draggingFrame
+                if frame.width > 1 { cardScreenRect = frame }
+                // The overlay takes the card over from here.
+                item.imageComponentsProvider = { [] }
+            }
+
+            onDrop?(drops, cardScreenRect)
+            return true
         }
     }
 }

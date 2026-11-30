@@ -798,13 +798,18 @@ struct WindowCanvas: NSViewRepresentable {
 struct EditMixedPairButton: View {
     let pair: FontPair
     var duplicate = false
+    var open: (() -> Void)? = nil
     @EnvironmentObject private var draft: MixedPairDraft
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Button {
             draft.begin(pair: pair, duplicate: duplicate, from: NSApp.keyWindow)
-            openWindow(id: MixedPairWindow.id)
+            if let open {
+                open()
+            } else {
+                openWindow(id: MixedPairWindow.id)
+            }
         } label: {
             Label(duplicate ? String(localized: "Duplicate Mixed Pair…") : String(localized: "Edit Mixed Pair…"),
                   systemImage: duplicate ? "plus.square.on.square" : "pencil")

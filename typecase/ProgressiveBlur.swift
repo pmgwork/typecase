@@ -23,7 +23,19 @@ extension View {
         radius: CGFloat = 14,
         isEnabled: Bool = true
     ) -> some View {
-        visualEffect { content, proxy in
+        modifier(ProgressiveTopBlurModifier(edge: edge, height: height, radius: radius, isEnabled: isEnabled))
+    }
+}
+
+private struct ProgressiveTopBlurModifier: ViewModifier {
+    let edge: ProgressiveBlurEdge
+    let height: CGFloat
+    let radius: CGFloat
+    let isEnabled: Bool
+    @Environment(\.isColumnRevealing) private var isColumnRevealing
+
+    func body(content: Content) -> some View {
+        content.visualEffect { content, proxy in
             let top = switch edge {
             case .window: proxy.frame(in: .global).minY
             case .libraryList: proxy.frame(in: .global).minY - ProgressiveBlur.listTop
@@ -32,7 +44,7 @@ extension View {
             return content.layerEffect(
                 ShaderLibrary.progressiveBlur(.float(top), .float(height), .float(radius)),
                 maxSampleOffset: CGSize(width: radius, height: radius),
-                isEnabled: isEnabled && top < height && top + proxy.size.height + radius > 0
+                isEnabled: isEnabled && !isColumnRevealing && top < height && top + proxy.size.height + radius > 0
             )
         }
     }
@@ -46,6 +58,10 @@ enum ProgressiveBlur {
     /// Blur only behind the control band: strongest at the panel's top,
     /// fading to zero at the controls' lower edge.
     static var listBand: CGFloat { LibraryPanel.headerHeight }
+
+    /// The sidebar's band under the window buttons: its rows scroll up to
+    /// the window's top and blur behind the buttons.
+    static var sidebarBand: CGFloat { LibraryPanel.margin + LibraryPanel.headerHeight }
 
     /// The list viewport reaches the panel's top, measured from the window.
     static var listTop: CGFloat { LibraryPanel.margin }

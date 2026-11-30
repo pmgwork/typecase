@@ -40,13 +40,19 @@ private struct SpecimenProbe: View {
             CachedSpecimenLine.resolve(text: text, name: "Helvetica", fileURL: nil, size: size, variations: nil)
         }
         let original = resolve()
-        for width in stride(from: CGFloat(500), through: 100, by: -10) {
+        var truncatedLines: [ObjectIdentifier] = []
+        for width in stride(from: CGFloat(500), through: 100, by: -1) {
             precondition(resolve() === original, "Width changes must reuse the shaped text")
             if let line = original.fitting(width) {
                 precondition(CTLineGetTypographicBounds(line, nil, nil, nil) <= Double(width) + 0.1,
                              "A narrow viewport must not draw the untruncated wide line")
+                if line !== original.line, truncatedLines.last != ObjectIdentifier(line) {
+                    truncatedLines.append(ObjectIdentifier(line))
+                }
             }
         }
+        precondition(truncatedLines.count <= text.count,
+                     "A live resize must reshape a truncated specimen per cut, not per pixel")
         precondition(original.fitting(original.width + 1) === original.line,
                      "Widening must restore the full specimen")
         precondition(original.fitting(0) == nil)

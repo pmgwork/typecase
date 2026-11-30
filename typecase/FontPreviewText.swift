@@ -78,7 +78,12 @@ struct FontPreviewText: View {
     }
 }
 
-/// Canvas stays a SwiftUI drawing surface, so the existing header blur works.
+extension EnvironmentValues {
+    @Entry var isColumnRevealing = false
+}
+
+/// Cached image keeps Core Text from re-rasterizing on every live-resize
+/// frame, while staying a SwiftUI surface so the header blur still applies.
 private struct CachedLineSpecimen: View {
     let layout: CachedSpecimenLine
     let text: String
@@ -87,23 +92,41 @@ private struct CachedLineSpecimen: View {
 
     var body: some View {
         let ink = (color ?? Color(nsColor: .labelColor)).resolve(in: environment)
-        Canvas { context, size in
-            guard let line = layout.fitting(size.width) else { return }
-            context.withCGContext { cg in
-                cg.setFillColor(CGColor(red: CGFloat(ink.red), green: CGFloat(ink.green),
-                                        blue: CGFloat(ink.blue), alpha: CGFloat(ink.opacity)))
-                let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-                let x = environment.layoutDirection == .rightToLeft ? max(0, size.width - width) : 0
-                let baseline = (size.height - layout.ascent - layout.descent) / 2 + layout.ascent
-                cg.translateBy(x: x, y: baseline)
-                cg.scaleBy(x: 1, y: -1)
-                cg.textMatrix = .identity
-                CTLineDraw(line, cg)
+        if environment.layoutDirection == .rightToLeft {
+            Canvas { context, size in
+                guard let line = layout.fitting(size.width) else { return }
+                context.withCGContext { cg in
+                    cg.setFillColor(CGColor(red: CGFloat(ink.red), green: CGFloat(ink.green),
+                                            blue: CGFloat(ink.blue), alpha: CGFloat(ink.opacity)))
+                    let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+                    let x = max(0, size.width - width)
+                    let baseline = (size.height - layout.ascent - layout.descent) / 2 + layout.ascent
+                    cg.translateBy(x: x, y: baseline)
+                    cg.scaleBy(x: 1, y: -1)
+                    cg.textMatrix = .identity
+                    CTLineDraw(line, cg)
+                }
             }
+            .clipped()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(text))
+        } else {
+            let scale = max(1, environment.displayScale)
+            GeometryReader { proxy in
+                let available = proxy.size.width
+                let height = proxy.size.height
+                if let cgImage = layout.image(
+                    fitting: available, height: height,
+                    red: ink.red, green: ink.green, blue: ink.blue, alpha: ink.opacity, scale: scale
+                ) {
+                    Image(decorative: cgImage, scale: scale)
+                        .frame(width: available, height: height, alignment: .leading)
+                        .clipped()
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(text))
         }
-        .clipped()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(text))
     }
 }
 
