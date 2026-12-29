@@ -100,6 +100,10 @@ struct PerformanceTests {
             previousManifestNames: nil, localizedNameCache: [:]
         ))
         precondition(first.files.count == 1 && !first.folderRecords.isEmpty && first.installedRecords.count == 2)
+        let preview = FontResolver.shared.nsFont(postScriptName: "ArialMT", fileURL: firstURL, size: 24)
+        let previewFile = CTFontCopyAttribute(preview as CTFont, kCTFontURLAttribute) as? URL
+        precondition(previewFile?.standardizedFileURL == firstURL.standardizedFileURL,
+                     "The selected file must win over a system registration with the same PostScript name")
         // Sentinels distinguish reuse from a reparse that returns equal data.
         // No system font is registered or changed.
         func marked(_ record: FaceRecord, _ marker: String) -> FaceRecord {
@@ -140,6 +144,33 @@ struct PerformanceTests {
         try fm.copyItem(at: source, to: hidden)
         let hiddenResult = await engine.scan(input(modified, paths: [hidden]))
         precondition(!hiddenResult.hasChanges && hiddenResult.files.count == 1, "Hidden event paths follow full-scan exclusions")
+        var flagged = movedURL
+        var values = URLResourceValues()
+        values.isHidden = true
+        try flagged.setResourceValues(values)
+        let madeHidden = await engine.scan(input(modified, paths: [movedURL]))
+        precondition(madeHidden.files.isEmpty && madeHidden.invalidatedFiles.contains(movedURL),
+                     "Hiding an existing file removes its previously cached faces")
+        values.isHidden = false
+        try flagged.setResourceValues(values)
+        let collection = root.appendingPathComponent("Collection.otc")
+        try fm.copyItem(at: URL(fileURLWithPath: "/System/Library/Fonts/Optima.ttc"), to: collection)
+        let unhidden = await engine.scan(input(madeHidden, paths: [movedURL, collection]))
+        precondition(unhidden.files[movedURL] != nil && (unhidden.files[collection]?.descriptorNames.count ?? 0) > 1)
+
+        // Simulate a sync client preserving the original metadata. An
+        // unchanged size and mtime must not keep the old usable font cached.
+        let previousStamp = unhidden.files[movedURL]!.stamp
+        let handle = try FileHandle(forWritingTo: movedURL)
+        try handle.write(contentsOf: Data(repeating: 0, count: Int(previousStamp.size)))
+        try handle.close()
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: previousStamp.modification)],
+                             ofItemAtPath: movedURL.path)
+        for paths: Set<URL>? in [[movedURL], nil] {
+            let replacement = await engine.scan(input(unhidden, paths: paths))
+            precondition(replacement.files[movedURL]?.descriptorNames.isEmpty == true
+                         && replacement.invalidatedFiles.contains(movedURL))
+        }
         let alias = root.deletingLastPathComponent().appendingPathComponent("typecase-alias-\(UUID())")
         try fm.createSymbolicLink(at: alias, withDestinationURL: root)
         defer { try? fm.removeItem(at: alias) }
@@ -165,7 +196,7 @@ struct PerformanceTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let monitor = FolderMonitor()
         let received = ObservationFlag()
-        let target = root.appendingPathComponent("Added.ttf")
+        let target = root.appendingPathComponent("Added.otc")
         monitor.onChanges = { paths in
             MainActor.assumeIsolated {
                 if paths == nil || paths!.contains(target) || paths!.contains(root) { received.value = true }
@@ -189,6 +220,9 @@ struct PerformanceTests {
     }
 
     @MainActor static func testCoverage() async throws {
+        let required = CoverageText.requiredScalars(in: "©\u{FE0F}葛\u{E0100}e\u{0301}")
+        precondition(required == Array("©葛e\u{0301}".unicodeScalars),
+                     "Ignore variation selectors while keeping ordinary combining marks")
         let catalog = FontCatalog()
         let state = LibraryViewState()
         state.previewText = "abc"

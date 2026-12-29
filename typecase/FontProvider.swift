@@ -142,8 +142,6 @@ nonisolated enum FontProviderRegistry {
 
 /// Reads the font file names a provider's app records in its manifest plists.
 nonisolated enum FontProviderManifests {
-    private static let fontExtensions = [".otf", ".ttf", ".ttc", ".dfont"]
-
     /// The lowercased font file names the provider lists across its manifests.
     static func installedFontFileNames(for provider: FontProvider) -> Set<String> {
         var names: Set<String> = []
@@ -169,7 +167,7 @@ nonisolated enum FontProviderManifests {
         switch value {
         case let string as String:
             let candidate = string.lowercased()
-            guard key == "filename" || fontExtensions.contains(where: candidate.hasSuffix) else { break }
+            guard key == "filename" || FontFileTypes.extensions.contains((candidate as NSString).pathExtension) else { break }
             names.insert(candidate)
             names.insert((candidate as NSString).lastPathComponent)
         case let array as [Any]:

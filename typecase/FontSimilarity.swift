@@ -318,10 +318,7 @@ actor FontSimilarity {
         var descriptors: [String: CTFontDescriptor]?
         return keys.map { key in
             if Task.isCancelled { return (key, nil) }
-            // A registered font wins; comparing PostScript names separates a
-            // real match from the fallback Core Text substitutes.
-            let registered = CTFontCreateWithName(key.postScriptName as CFString, 64, nil)
-            if (CTFontCopyPostScriptName(registered) as String) == key.postScriptName {
+            if let registered = FontResolver.registeredFont(key.postScriptName, fileURL: key.fileURL, size: 64) {
                 return (key, FontShape.features(of: registered, language: key.language))
             }
             guard let url = key.fileURL else { return (key, nil) }

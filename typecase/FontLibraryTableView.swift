@@ -2,6 +2,11 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Allows the window's motion controller to follow the table across view updates.
+@MainActor protocol LibraryTableOwner: AnyObject {
+    var table: NSTableView? { get set }
+}
+
 /// Native `NSTableView` backing the library and mixed-pair lists.
 ///
 /// Using AppKit's table directly avoids SwiftUI `List`'s per-frame layout pass
@@ -12,7 +17,7 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
     let datasetID: AnyHashable
     @Binding var selection: Set<FontFamily.ID>
     let viewState: LibraryViewState
-    let rowMotion: LibraryRowMotionState
+    let rowMotion: any LibraryTableOwner
     let topInset: CGFloat
     let bottomInset: CGFloat
     let appearance: NSAppearance?
@@ -275,6 +280,18 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
                 isSyncingSelectionFromApp = false
             }
             updateVisibleRowSelectionStates()
+            // The selection notification was suppressed while restoring rows.
+            // Read the resulting lead after the SwiftUI update, unless a later
+            // selection or a user gesture has already supplied one.
+            guard selection.count > 1, parent.viewState.focusedSelectionID == nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let table = self.tableView,
+                      self.parent.viewState.focusedSelectionID == nil,
+                      self.parent.viewState.selection == selection else { return }
+                self.parent.viewState.focusNativeSelection(
+                    row: table.selectedRow, selectedRows: table.selectedRowIndexes, rowIDs: self.rowIDs
+                )
+            }
         }
 
         func updateVisibleRows() {

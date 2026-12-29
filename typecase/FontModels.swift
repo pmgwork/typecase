@@ -1,6 +1,10 @@
 import Darwin
 import Foundation
 
+nonisolated enum FontFileTypes {
+    static let extensions: Set<String> = ["otf", "ttf", "ttc", "otc", "dfont"]
+}
+
 /// Where a font family comes from: the Mac itself, an added folder, or a
 /// subscription service that manages its own fonts.
 nonisolated struct FontSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable {
@@ -36,6 +40,12 @@ nonisolated struct FontSource: RawRepresentable, Hashable, Codable, Identifiable
             ? String(localized: "Added folder — use the radio button to activate or deactivate")
             : String(localized: "Installed on this Mac — deactivate it in Font Book")
     }
+}
+
+/// The same PostScript name can describe different files in the library.
+nonisolated struct FontFaceKey: Hashable, Sendable {
+    let postScriptName: String
+    let fileURL: URL?
 }
 
 nonisolated struct FontFace: Identifiable, Hashable, Codable, Sendable {

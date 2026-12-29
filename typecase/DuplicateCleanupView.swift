@@ -9,7 +9,13 @@ struct DuplicateCleanupView: View {
     @State private var filesByURL: [URL: DuplicateCleanupFile] = [:]
     @State private var visibleURLs: Set<URL> = []
     @State private var folderGroups: [FolderGroup] = []
-    @State private var trashMessage = ""
+    private struct Review {
+        let selected: Set<URL>
+        let unlocked: Set<URL>
+        let files: [DuplicateCleanupFile]
+        let message: String
+    }
+    @State private var review: Review?
     /// Copies in use that the person unlocked to clean up.
     @State private var unlocked: Set<URL> = []
     @State private var selected: Set<URL> = []
@@ -85,13 +91,14 @@ struct DuplicateCleanupView: View {
             reloadsAfterScan = false
             Task { await loadFiles() }
         }
-        .confirmationDialog(String(localized: "Move selected font files to Trash?"), isPresented: $confirmsTrash, titleVisibility: .visible) {
+        .confirmationDialog(String(localized: "Move selected font files to Trash?"), isPresented: $confirmsTrash,
+                            titleVisibility: .visible, presenting: review) { review in
             Button(String(localized: "Move to Trash"), role: .destructive) {
                 Task {
                     isTrashing = true
                     defer { isTrashing = false }
                     do {
-                        try await catalog.trashDuplicateFiles(selected, unlocked: unlocked, reviewed: files)
+                        try await catalog.trashDuplicateFiles(review.selected, unlocked: review.unlocked, reviewed: review.files)
                         dismiss()
                     } catch {
                         failure = error.localizedDescription
@@ -101,8 +108,8 @@ struct DuplicateCleanupView: View {
                     }
                 }
             }
-        } message: {
-            Text(trashMessage)
+        } message: { review in
+            Text(review.message)
         }
         .alert(String(localized: "Could Not Clean Up Duplicates"), isPresented: Binding(
             get: { failure != nil }, set: { if !$0 { failure = nil } }
@@ -174,7 +181,7 @@ struct DuplicateCleanupView: View {
             Button(String(localized: "Cancel")) { dismiss() }
                 .keyboardShortcut(.cancelAction)
             Button(String(localized: "Move to Trash"), role: .destructive) {
-                trashMessage = makeTrashMessage()
+                review = Review(selected: selected, unlocked: unlocked, files: files, message: makeTrashMessage())
                 confirmsTrash = true
             }
                 .disabled(!canRemove)

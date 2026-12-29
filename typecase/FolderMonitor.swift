@@ -66,7 +66,7 @@ nonisolated final class FolderMonitor: @unchecked Sendable {
             // Directory events include renames/deletions. Ignore ordinary
             // non-font files, such as editor metadata and documentation.
             if flag & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir) != 0
-                || ["otf", "ttf", "ttc", "dfont"].contains(url.pathExtension.lowercased()) {
+                || FontFileTypes.extensions.contains(url.pathExtension.lowercased()) {
                 pendingPaths.insert(url)
             }
         }

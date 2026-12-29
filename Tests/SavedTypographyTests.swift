@@ -2,7 +2,7 @@ import Foundation
 
 @main
 struct SavedTypographyTests {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         let suite = "TypeCase.SavedTypographyTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -26,7 +26,8 @@ struct SavedTypographyTests {
         precondition(catalog.updateMixedPair(id: UUID(), references: references, typesetting: nil) == nil)
         let copy = catalog.addMixedPair(references: changed, typesetting: options)!
         precondition(copy.id != edited.id && copy.references.map(\.reference) == edited.references.map(\.reference))
-        precondition(copy.options == edited.options && catalog.mixedPairs.count == 2)
+        precondition(copy.options == edited.options && copy.symbols == unavailable && catalog.mixedPairs.count == 2,
+                     "A copy keeps typesetting and unavailable references for Quick Look's warning and fallback")
 
         let viewState = LibraryViewState()
         viewState.selection = [copy.selectionID, edited.selectionID, "unrelated-family"]
@@ -35,9 +36,6 @@ struct SavedTypographyTests {
         viewState.selection = [copy.selectionID]
         precondition(viewState.selectedMixedPairs(catalog: catalog) == [copy],
                      "Changing selection updates the mix shown by Quick Look")
-        precondition(viewState.selectedMixedPairs(catalog: catalog)[0].options == options)
-        precondition(viewState.selectedMixedPairs(catalog: catalog)[0].symbols == unavailable,
-                     "Missing references stay available for Quick Look's warning and fallback")
         viewState.selection = ["pair:" + UUID().uuidString, "unrelated-family"]
         precondition(viewState.selectedMixedPairs(catalog: catalog).isEmpty,
                      "Deleted or unavailable pairs never leave a stale Quick Look selection")
@@ -94,12 +92,39 @@ struct SavedTypographyTests {
         precondition(!defaults.bool(forKey: "savedComparisonsMigratedToTags"))
 
         precondition(corrupt.saveFamiliesAsTag(name: "Display", familyIDs: ["japanese"]) == "Display")
+        var filter = SmartFilter(name: "Saved", scope: .tag("Display"), query: "",
+                                 category: nil, activation: .all)
+        filter.tag = "DISPLAY"
+        corrupt.addSmartFilter(filter)
         precondition(corrupt.renameTag("Display", to: "Display") == nil, "Identical rename is a no-op")
         precondition(corrupt.renameTag("Display", to: "display") == "display", "Case-only rename keeps requested spelling")
         precondition(corrupt.renameTag("display", to: "SECOND") == "Second",
                      "Merging into an existing tag preserves canonical casing")
         precondition(corrupt.knownTags == ["Second"])
         precondition(corrupt.userTags["japanese"] == ["Second"] && corrupt.userTags["latin"] == ["Second"])
+        let refreshed = FontCatalog(defaults: defaults)
+        let renamed = refreshed.smartFilter(withID: filter.id)
+        precondition(renamed?.tag == "Second" && renamed?.scopeSelection == .tag("Second"),
+                     "Both the saved destination and the additional tag follow a merge after relaunch")
+        let records = ["A", "B", "C"].map { name in
+            FaceRecord(family: name, localizedNames: [:], manufacturer: "", source: .system,
+                       category: .sansSerif, languages: [],
+                       face: FontFace(postScriptName: "\(name)-Regular", styleName: "Regular", weight: 5,
+                                      fileURL: nil, isInstalled: true, isManaged: false))
+        }
+        await refreshed.adopt(FontScanSnapshot(roots: [], manifestNames: [:], installedSeeds: [],
+                                               installedRecords: records, folderRecords: [], files: [:],
+                                               localizedNameCache: [:], folderTrees: []))
+        refreshed.setInQuickCollection(true, families: refreshed.families)
+        let before = refreshed.dataRevision
+        precondition(refreshed.saveQuickCollection(asTag: "New") == "New")
+        precondition(refreshed.dataRevision == before + 1 && refreshed.fontCount(for: .tag("New")) == 3,
+                     "Saving a collection must publish all memberships in one update")
+        let style = StyleSelectionID.make(familyID: "b", face: records[1].face)
+        viewState.selection = [style]
+        viewState.reconcile(with: refreshed, settings: AppSettings(defaults: defaults))
+        precondition(viewState.focusedFace(catalog: refreshed)?.face?.postScriptName == "B-Regular",
+                     "A refresh keeps the selected style, even outside the first family")
         print("PASS: pair editing, duplication, comparison tags, deduplication, merging, persistence and one-time legacy migration")
     }
 }

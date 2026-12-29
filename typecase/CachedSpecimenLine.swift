@@ -90,15 +90,17 @@ import CoreText
     /// the available width. Widths that share a cut share one image.
     func image(fitting availableWidth: CGFloat, height: CGFloat,
                red: Float, green: Float, blue: Float, alpha: Float, scale: CGFloat) -> CGImage? {
-        guard height > 0, let (variant, line) = variant(fitting: availableWidth) else { return nil }
+        guard height.isFinite, height > 0, scale.isFinite, scale > 0,
+              let (variant, line) = variant(fitting: availableWidth) else { return nil }
         let key = ImageKey(
             variant: variant, height: max(1, Int(ceil(height))),
             red: red, green: green, blue: blue, alpha: alpha, scale: scale
         )
         if let hit = images.value(forKey: key) { return hit }
-        let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        let logicalWidth = max(1, Int(ceil(lineWidth)) + 2)
-        let pixelWidth = max(1, Int(ceil(CGFloat(logicalWidth) * scale)))
+        // Advances exclude ink outside the first and last glyph's bearings.
+        // Translate by whole points to preserve the original pixel alignment.
+        let drawing = placement(of: line, height: height)
+        let pixelWidth = max(1, Int(ceil((drawing.right - drawing.left + 2) * scale)))
         let pixelHeight = max(1, Int(ceil(CGFloat(key.height) * scale)))
         guard let context = CGContext(
             data: nil, width: pixelWidth, height: pixelHeight,
@@ -109,13 +111,35 @@ import CoreText
         context.scaleBy(x: scale, y: scale)
         context.setFillColor(CGColor(red: CGFloat(red), green: CGFloat(green),
                                      blue: CGFloat(blue), alpha: CGFloat(alpha)))
-        let baseline = (height - ascent - descent) / 2 + descent
-        context.translateBy(x: 0, y: baseline)
+        context.translateBy(x: -drawing.left, y: drawing.baseline)
+        context.scaleBy(x: drawing.factor, y: drawing.factor)
         context.textMatrix = .identity
         CTLineDraw(line, context)
         guard let cgImage = context.makeImage() else { return nil }
         images.insert(cgImage, forKey: key)
         return cgImage
+    }
+
+    struct Placement {
+        let left: CGFloat
+        let right: CGFloat
+        let baseline: CGFloat
+        let factor: CGFloat
+    }
+
+    func placement(of line: CTLine, height: CGFloat) -> Placement {
+        let advance = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        let baseline = (height - ascent - descent) / 2 + descent
+        guard !ink.isEmpty else { return Placement(left: 0, right: advance, baseline: baseline, factor: 1) }
+        // Keep the usual baseline whenever possible. Some calligraphic
+        // faces have swashes taller than the entire fixed-height list row.
+        let margin = min(1, height / 4)
+        let factor = min(1, (height - 2 * margin) / ink.height)
+        let bottom = margin - ink.minY * factor
+        let top = height - margin - ink.maxY * factor
+        return Placement(left: min(0, floor(ink.minX * factor)), right: max(advance, ink.maxX) * factor,
+                         baseline: min(max(baseline, bottom), top), factor: factor)
     }
 
     private func variant(fitting availableWidth: CGFloat) -> (Variant, CTLine)? {

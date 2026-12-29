@@ -3,7 +3,7 @@ import CoreText
 import SwiftUI
 import Observation
 
-/// Caches whether a PostScript name resolves to an installed font.
+/// Caches whether a PostScript name resolves to the requested font file.
 ///
 /// `NSFont(name:size:)` performs a Core Text lookup on every call, and previews
 /// query it whenever a row is evaluated. Registration changes invalidate the cache.
@@ -13,7 +13,7 @@ final class FontResolver {
     private(set) var revision = 0
     static let shared = FontResolver()
 
-    @ObservationIgnored private var availability = BoundedCache<String, Bool>(countLimit: 8192)
+    @ObservationIgnored private var availability = BoundedCache<FontFaceKey, Bool>(countLimit: 8192)
     // Scrolling the list asks for every row's file again as rows come back
     // into view. A cache smaller than the library evicted the files the next
     // rows needed, so scrolling kept re-reading font files on the main actor.
@@ -33,17 +33,32 @@ final class FontResolver {
         let features: [String: Bool]
     }
 
-    func isAvailable(_ postScriptName: String) -> Bool {
-        if let cached = availability.value(forKey: postScriptName) { return cached }
-        let available = NSFont(name: postScriptName, size: 12) != nil
-        availability.insert(available, forKey: postScriptName)
+    /// When another file has claimed the name, callers must fall back to
+    /// the descriptor of the requested copy.
+    nonisolated static func registeredFont(_ name: String, fileURL: URL?, size: CGFloat) -> CTFont? {
+        let font = CTFontCreateWithName(name as CFString, size, nil)
+        guard (CTFontCopyPostScriptName(font) as String) == name else { return nil }
+        if let fileURL {
+            guard let resolved = CTFontCopyAttribute(font, kCTFontURLAttribute) as? URL,
+                  resolved == fileURL || resolved.standardizedFileURL == fileURL.standardizedFileURL else {
+                return nil
+            }
+        }
+        return font
+    }
+
+    private func isAvailable(_ postScriptName: String, fileURL: URL?) -> Bool {
+        let key = FontFaceKey(postScriptName: postScriptName, fileURL: fileURL)
+        if let cached = availability.value(forKey: key) { return cached }
+        let available = Self.registeredFont(postScriptName, fileURL: fileURL, size: 12) != nil
+        availability.insert(available, forKey: key)
         return available
     }
 
     /// Whether a face can actually be drawn: installed in the process, or
     /// readable from its font file.
     func isResolvable(postScriptName: String, fileURL: URL?) -> Bool {
-        if isAvailable(postScriptName) { return true }
+        if isAvailable(postScriptName, fileURL: fileURL) { return true }
         guard let fileURL else { return false }
         return descriptor(postScriptName: postScriptName, fileURL: fileURL) != nil
     }
@@ -83,7 +98,7 @@ final class FontResolver {
         ) {
             return Font(CTFontCreateWithFontDescriptor(descriptor, size, nil))
         }
-        if isAvailable(postScriptName) {
+        if isAvailable(postScriptName, fileURL: fileURL) {
             return .custom(postScriptName, size: size)
         }
         guard let fileURL,
@@ -109,8 +124,8 @@ final class FontResolver {
         ) {
             return CTFontCreateWithFontDescriptor(descriptor, size, nil) as NSFont
         }
-        if let installed = NSFont(name: postScriptName, size: size) {
-            return installed
+        if let installed = Self.registeredFont(postScriptName, fileURL: fileURL, size: size) {
+            return installed as NSFont
         }
         guard let fileURL,
               let descriptor = descriptor(postScriptName: postScriptName, fileURL: fileURL) else {
@@ -124,8 +139,7 @@ final class FontResolver {
     nonisolated static func backgroundVariableInfo(
         postScriptName: String, fileURL: URL?, size: CGFloat
     ) -> VariableFontInfo? {
-        let registered = CTFontCreateWithName(postScriptName as CFString, size, nil)
-        if (CTFontCopyPostScriptName(registered) as String) == postScriptName {
+        if let registered = registeredFont(postScriptName, fileURL: fileURL, size: size) {
             return variationInfo(for: registered)
         }
         guard let fileURL,
@@ -165,7 +179,7 @@ final class FontResolver {
 
     /// The descriptor of the requested instance before any axis overrides.
     private func baseDescriptor(postScriptName: String, fileURL: URL?, size: CGFloat) -> CTFontDescriptor? {
-        if isAvailable(postScriptName) {
+        if isAvailable(postScriptName, fileURL: fileURL) {
             return CTFontDescriptorCreateWithNameAndSize(postScriptName as CFString, size)
         }
         guard let fileURL else { return nil }
@@ -242,7 +256,7 @@ final class FontResolver {
         revision += 1
         // A font made before registration changed may now resolve otherwise.
         previewFonts.removeAll()
-        for name in names { availability.removeValue(forKey: name) }
+        availability.remove { names.contains($0.postScriptName) }
         for url in urls {
             let normalized = url.standardizedFileURL
             descriptorsByURL.removeValue(forKey: normalized)

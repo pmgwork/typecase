@@ -30,7 +30,8 @@ private actor PreparationProbe {
     nonisolated static func fixture() -> LibraryFilterSnapshot {
         let root = URL(fileURLWithPath: "/fixtures/fonts", isDirectory: true)
         func family(_ name: String, source: FontSource, enabled: Bool, maker: String) -> FontFamily {
-            FontFamily(id: name, localizedName: name, languages: [], localizedNames: [:], manufacturer: maker,
+            FontFamily(id: name, localizedName: name, languages: name == "Delta" ? [.japanese] : [],
+                       localizedNames: [:], manufacturer: maker,
                        source: source, category: .sansSerif, faces: [
                         FontFace(postScriptName: name, styleName: "Regular", weight: 5,
                                  fileURL: root.appendingPathComponent(name + ".ttf"),
@@ -103,7 +104,10 @@ private actor PreparationProbe {
         let serif = SmartFilter(name: "Serif", scope: .section(.all), query: "",
                                 category: .serif, activation: .all)
         var saved = input
-        saved.smartFilters = Dictionary(uniqueKeysWithValues: [local, enabled, tagged, serif].map { ($0.id, $0) })
+        var latin = SmartFilter(name: "Latin / Other", scope: .section(.all), query: "",
+                                category: nil, activation: .all)
+        latin.language = .latin
+        saved.smartFilters = Dictionary(uniqueKeysWithValues: [local, enabled, tagged, serif, latin].map { ($0.id, $0) })
         func smart(_ filter: SmartFilter, _ query: String = "") throws -> [String] {
             try saved.filter(request(query, selection: .smartFilter(filter.id))).ids
         }
@@ -111,6 +115,7 @@ private actor PreparationProbe {
         try require(smart(local, "Gam") == ["Gamma"])
         try require(smart(enabled) == ["Alpha", "Delta"])
         try require(smart(tagged) == ["Gamma"])
+        try require(smart(latin) == ["Alpha", "Beta", "Gamma"])
         try require(saved.filter(request(selection: .smartFilter(serif.id))).sectionIsEmpty,
                     "Fonts the saved criteria exclude do not count toward the destination")
         try require(saved.filter(request(selection: .smartFilter(UUID()))).sectionIsEmpty)

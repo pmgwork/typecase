@@ -189,7 +189,11 @@ nonisolated struct LibraryFilterSnapshot: Sendable {
     /// A smart filter's criteria beyond the toolbar's: language, tag, and
     /// favorites.
     private func passesExtraCriteria(_ family: FontFamily, of filter: SmartFilter) -> Bool {
-        if let language = filter.language, !family.languages.contains(language) { return false }
+        if let language = filter.language {
+            // Latin / Other is also the fallback for fonts with no script metadata.
+            let matches = language == .latin ? family.previewLanguage == .latin : family.languages.contains(language)
+            if !matches { return false }
+        }
         if let tag = filter.tag, !(taggedFamilyIDs[tag.lowercased()]?.contains(family.id) ?? false) { return false }
         if filter.favoritesOnly == true, !favorites.contains(family.id) { return false }
         return true

@@ -1,5 +1,13 @@
 import Foundation
 
+/// A PostScript name may refer to different copies, or to new contents
+/// at the same path after the catalog has published a scan.
+nonisolated struct GlyphInventoryKey: Hashable, Sendable {
+    let postScriptName: String
+    let fileURL: URL?
+    let revision: Int
+}
+
 /// The script groups the glyph browser filters by. Ranges follow the Unicode
 /// blocks of each group; anything outside them falls under `other`.
 nonisolated enum GlyphBlock: String, CaseIterable, Identifiable, Hashable, Sendable {

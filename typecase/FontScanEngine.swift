@@ -1,5 +1,6 @@
 import CoreText
 import Foundation
+import Synchronization
 
 /// A font face parsed from a font file or from the installed font set.
 ///
@@ -51,12 +52,20 @@ nonisolated struct FontFileStamp: Hashable, Codable, Sendable {
     /// `0` when the file system does not report it.
     let creation: TimeInterval
     let size: Int64
+    /// File writes still advance ctime when a sync tool restores mtime and creation dates.
+    var attributeModification: TimeInterval?
+    /// Stable across moves on the same volume. A file copy has a different identifier.
+    var identifier: Data?
 }
 
 nonisolated struct CachedFontFile: Codable, Sendable {
     let stamp: FontFileStamp
     let descriptorNames: Set<String>
     let records: [FaceRecord]
+
+    var isManaged: Bool {
+        !records.isEmpty && records.allSatisfy { $0.face.isManaged && $0.source.provider == nil }
+    }
 }
 
 nonisolated struct FontScanInput: Sendable {
@@ -95,8 +104,6 @@ nonisolated struct FontScanOutput: Sendable {
 /// a scan never blocks the UI. Files and installed faces that do need parsing
 /// are parsed on every core.
 actor FontScanEngine {
-    private static let fontExtensions: Set<String> = ["otf", "ttf", "ttc", "dfont"]
-
     private var manifestCache: [String: (stamp: [Date?], names: Set<String>)] = [:]
 
     /// The font file names each provider's app records, reread only when a
@@ -121,25 +128,32 @@ actor FontScanEngine {
     func scan(_ input: FontScanInput) -> FontScanOutput {
         var nameCache = input.localizedNameCache
         let manifestNames = providerManifestNames()
-        let incremental = input.changedPaths != nil && input.roots == input.previousRoots
+        // Distinct bookmarks can resolve to the same directory after a move.
+        var seenRoots: Set<String> = []
+        let roots = input.roots.filter { seenRoots.insert($0.standardizedFileURL.path).inserted }
+        let incremental = input.changedPaths != nil && roots == input.previousRoots
         var currentStamps = incremental ? input.previousFiles.mapValues(\.stamp) : [:]
-        let paths = incremental ? Array(input.changedPaths!) : input.roots
+        let paths = incremental ? Array(input.changedPaths!) : roots
         let keys: Set<URLResourceKey> = [
             .isDirectoryKey, .isRegularFileKey, .contentModificationDateKey, .creationDateKey, .fileSizeKey,
+            .attributeModificationDateKey, .fileResourceIdentifierKey,
         ]
         func collect(_ url: URL) {
-            guard Self.fontExtensions.contains(url.pathExtension.lowercased()),
+            guard FontFileTypes.extensions.contains(url.pathExtension.lowercased()),
                   let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { return }
             currentStamps[url.standardizedFileURL] = FontFileStamp(
                 modification: values.contentModificationDate?.timeIntervalSince1970 ?? 0,
                 creation: values.creationDate?.timeIntervalSince1970 ?? 0,
-                size: Int64(values.fileSize ?? 0)
+                size: Int64(values.fileSize ?? 0),
+                attributeModification: values.attributeModificationDate?.timeIntervalSince1970,
+                identifier: values.fileResourceIdentifier as? Data
             )
         }
         // Coalesce parent/child events so a directory is never walked twice.
+        var excludedPaths: Set<String> = []
         let normalized = Set(paths.flatMap { event -> [URL] in
             let components = event.standardizedFileURL.resolvingSymlinksInPath().pathComponents
-            return input.roots.compactMap { root -> URL? in
+            return roots.compactMap { root -> URL? in
                 let root = root.standardizedFileURL
                 let rootComponents = root.resolvingSymlinksInPath().pathComponents
                 guard components.starts(with: rootComponents) else { return nil }
@@ -154,6 +168,9 @@ actor FontScanEngine {
                 while ancestor.path != root.path {
                     let values = try? ancestor.resourceValues(forKeys: [.isHiddenKey, .isPackageKey])
                     if ancestor.lastPathComponent.hasPrefix(".") || values?.isHidden == true || values?.isPackage == true {
+                        // A formerly visible file or subtree must leave the cache
+                        // even though the enumerator must no longer visit it.
+                        excludedPaths.insert(ancestor.path)
                         return nil
                     }
                     let parent = ancestor.deletingLastPathComponent()
@@ -175,7 +192,7 @@ actor FontScanEngine {
         }
         let scanPaths = normalized.filter { !isCovered($0, by: normalizedPaths, includingSelf: false) }
         if incremental {
-            let scopes = Set(scanPaths.map(\.path))
+            let scopes = excludedPaths.union(scanPaths.map(\.path))
             currentStamps = currentStamps.filter { !isCovered($0.key, by: scopes, includingSelf: true) }
         }
         for path in scanPaths {
@@ -190,7 +207,7 @@ actor FontScanEngine {
                 collect(path)
             }
         }
-        let filesByRoot = Dictionary(uniqueKeysWithValues: input.roots.map { root in
+        let filesByRoot = Dictionary(uniqueKeysWithValues: roots.map { root in
             let components = root.standardizedFileURL.pathComponents
             return (root, currentStamps.keys.filter { $0.pathComponents.starts(with: components) }
                 .sorted { $0.path < $1.path })
@@ -207,7 +224,8 @@ actor FontScanEngine {
             removed.append(url)
         }
         for (url, stamp) in currentStamps {
-            if let cached = files[url], cached.stamp == stamp { continue }
+            if let cached = files[url], cached.stamp == stamp,
+               !(incremental && normalizedPaths.contains(url.path)) { continue }
             changed.append(url)
         }
         changed.sort { $0.path < $1.path }
@@ -237,7 +255,7 @@ actor FontScanEngine {
         }
 
         let installedChanged = Set(input.previousInstalledSeeds) != Set(input.installedSeeds)
-        let rootsChanged = input.previousRoots != input.roots
+        let rootsChanged = input.previousRoots != roots
         let hasChanges = installedChanged || rootsChanged || manifestsChanged
             || !changed.isEmpty || !removed.isEmpty
 
@@ -286,7 +304,7 @@ actor FontScanEngine {
         for parsed in parsedChunks { nameCache.merge(parsed.names) { current, _ in current } }
 
         var folderRecords: [FaceRecord] = []
-        for root in input.roots {
+        for root in roots {
             for url in filesByRoot[root] ?? [] {
                 if let cached = files[url] {
                     folderRecords.append(contentsOf: cached.records)
@@ -294,7 +312,7 @@ actor FontScanEngine {
             }
         }
 
-        let folderTrees = input.roots
+        let folderTrees = roots
             .map { makeFolderTree(root: $0, fontFiles: filesByRoot[$0] ?? []) }
             .sorted { $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending }
 
@@ -318,19 +336,18 @@ actor FontScanEngine {
     private static let installedChunkSize = 64
 
     /// Maps the elements on every core, keeping their order.
-    nonisolated private static func concurrentMap<Element, Result>(
+    nonisolated private static func concurrentMap<Element: Sendable, Result: Sendable>(
         _ elements: [Element],
-        _ transform: (Element) -> Result
+        _ transform: @Sendable (Element) -> Result
     ) -> [Result] {
         guard elements.count > 1 else { return elements.map(transform) }
-        var results = [Result?](repeating: nil, count: elements.count)
-        results.withUnsafeMutableBufferPointer { slots in
-            // Each iteration writes only its own slot.
-            DispatchQueue.concurrentPerform(iterations: elements.count) { index in
-                slots[index] = transform(elements[index])
-            }
+        let results = Mutex([Result?](repeating: nil, count: elements.count))
+        DispatchQueue.concurrentPerform(iterations: elements.count) { index in
+            // Parse concurrently. Only publishing the completed result needs the lock.
+            let result = transform(elements[index])
+            results.withLock { $0[index] = result }
         }
-        return results.map { $0! }
+        return results.withLock { slots in slots.map { $0! } }
     }
 
     nonisolated private static func parseFontFile(
@@ -411,7 +428,7 @@ actor FontScanEngine {
             weight: weight,
             fileURL: url,
             isInstalled: false,
-            isManaged: managed
+            isManaged: managed && source.provider == nil
         )
         return FaceRecord(
             family: family,

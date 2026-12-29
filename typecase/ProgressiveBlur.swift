@@ -35,16 +35,18 @@ private struct ProgressiveTopBlurModifier: ViewModifier {
     @Environment(\.isColumnRevealing) private var isColumnRevealing
 
     func body(content: Content) -> some View {
-        content.visualEffect { content, proxy in
+        let listTop = ProgressiveBlur.listTop
+        let enabled = isEnabled && !isColumnRevealing
+        return content.visualEffect { content, proxy in
             let top = switch edge {
             case .window: proxy.frame(in: .global).minY
-            case .libraryList: proxy.frame(in: .global).minY - ProgressiveBlur.listTop
+            case .libraryList: proxy.frame(in: .global).minY - listTop
             case .scrollView: proxy.frame(in: .scrollView).minY
             }
             return content.layerEffect(
                 ShaderLibrary.progressiveBlur(.float(top), .float(height), .float(radius)),
                 maxSampleOffset: CGSize(width: radius, height: radius),
-                isEnabled: isEnabled && !isColumnRevealing && top < height && top + proxy.size.height + radius > 0
+                isEnabled: enabled && top < height && top + proxy.size.height + radius > 0
             )
         }
     }

@@ -15,18 +15,13 @@ nonisolated struct CoverageFaceQuery: Sendable, Hashable {
 /// file changes. Only a family's preview face is queried, matching the face the
 /// list shows while it is collapsed.
 actor FontCoverage {
-    private struct FaceKey: Hashable {
-        let postScriptName: String
-        let fileURL: URL?
-    }
-
     // Every preview face is checked in order on each new preview text. An LRU
     // smaller than the library evicts, during that scan, exactly the faces
     // the next scan needs first, so every check rebuilt every set. The limits
     // hold the whole of a large library; a character set takes about 8 KB per
     // Unicode plane it uses, so a few thousand fonts stay within tens of MB.
-    private var characterSets = BoundedCache<FaceKey, CFCharacterSet>(countLimit: 8192, costLimit: 96 * 1024 * 1024)
-    private var unavailableFaces = BoundedCache<FaceKey, Bool>(countLimit: 8192)
+    private var characterSets = BoundedCache<FontFaceKey, CFCharacterSet>(countLimit: 8192, costLimit: 96 * 1024 * 1024)
+    private var unavailableFaces = BoundedCache<FontFaceKey, Bool>(countLimit: 8192)
     private var descriptorsByURL = BoundedCache<URL, [String: CTFontDescriptor]>(countLimit: 128, costLimit: 2048)
     private var unreadableURLs = BoundedCache<URL, Bool>(countLimit: 128)
 
@@ -41,7 +36,7 @@ actor FontCoverage {
         var matches: Set<FontFamily.ID> = []
         for family in families {
             if Task.isCancelled { break }
-            let key = FaceKey(
+            let key = FontFaceKey(
                 postScriptName: family.postScriptName,
                 fileURL: family.fileURL?.standardizedFileURL
             )
@@ -58,7 +53,7 @@ actor FontCoverage {
     func missingCharacters(postScriptName: String, fileURL: URL?, text: String) -> [String] {
         let scalars = CoverageText.requiredScalars(in: text)
         guard !scalars.isEmpty else { return [] }
-        let key = FaceKey(postScriptName: postScriptName, fileURL: fileURL?.standardizedFileURL)
+        let key = FontFaceKey(postScriptName: postScriptName, fileURL: fileURL?.standardizedFileURL)
         guard let characterSet = characterSet(for: key) else { return [] }
 
         var missing: [String] = []
@@ -75,7 +70,7 @@ actor FontCoverage {
     /// planes the character set reports members in are scanned, so a CJK font
     /// costs two planes rather than the whole code space.
     func coveredCodePoints(postScriptName: String, fileURL: URL?) -> [UInt32] {
-        let key = FaceKey(postScriptName: postScriptName, fileURL: fileURL?.standardizedFileURL)
+        let key = FontFaceKey(postScriptName: postScriptName, fileURL: fileURL?.standardizedFileURL)
         guard let characterSet = characterSet(for: key) else { return [] }
 
         var codePoints: [UInt32] = []
@@ -104,7 +99,7 @@ actor FontCoverage {
 
     // MARK: - Resolution
 
-    private func characterSet(for key: FaceKey) -> CFCharacterSet? {
+    private func characterSet(for key: FontFaceKey) -> CFCharacterSet? {
         if let cached = characterSets.value(forKey: key) { return cached }
         guard unavailableFaces.value(forKey: key) == nil else { return nil }
         guard let font = resolveFont(for: key) else {
@@ -117,12 +112,8 @@ actor FontCoverage {
         return characterSet
     }
 
-    private func resolveFont(for key: FaceKey) -> CTFont? {
-        // A registered font wins. Comparing PostScript names separates a real
-        // match from the system fallback that Core Text substitutes for names
-        // which are not currently available.
-        let registered = CTFontCreateWithName(key.postScriptName as CFString, 12, nil)
-        if (CTFontCopyPostScriptName(registered) as String) == key.postScriptName {
+    private func resolveFont(for key: FontFaceKey) -> CTFont? {
+        if let registered = FontResolver.registeredFont(key.postScriptName, fileURL: key.fileURL, size: 12) {
             return registered
         }
         guard let url = key.fileURL,
@@ -160,7 +151,7 @@ nonisolated enum CoverageText {
             // Control and format characters (newlines, variation selectors,
             // joiners) have no glyph of their own, so they never constrain
             // coverage.
-            guard category != .control, category != .format else { continue }
+            guard category != .control, category != .format, !scalar.properties.isVariationSelector else { continue }
             if seen.insert(scalar.value).inserted {
                 scalars.append(scalar)
             }

@@ -98,11 +98,10 @@ private struct CachedLineSpecimen: View {
                 context.withCGContext { cg in
                     cg.setFillColor(CGColor(red: CGFloat(ink.red), green: CGFloat(ink.green),
                                             blue: CGFloat(ink.blue), alpha: CGFloat(ink.opacity)))
-                    let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-                    let x = max(0, size.width - width)
-                    let baseline = (size.height - layout.ascent - layout.descent) / 2 + layout.ascent
-                    cg.translateBy(x: x, y: baseline)
-                    cg.scaleBy(x: 1, y: -1)
+                    let drawing = layout.placement(of: line, height: size.height)
+                    let x = max(-drawing.left, size.width - drawing.right)
+                    cg.translateBy(x: x, y: size.height - drawing.baseline)
+                    cg.scaleBy(x: drawing.factor, y: -drawing.factor)
                     cg.textMatrix = .identity
                     CTLineDraw(line, cg)
                 }

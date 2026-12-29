@@ -1171,8 +1171,7 @@ private struct Sidebar: View, Equatable {
     private func dropFamilies(_ drops: [FontFamilyDrag], onTag tag: String) -> Bool {
         let families = droppedFamilies(drops)
         guard !families.isEmpty else { return false }
-        let added = families.filter { catalog.addTag(tag, to: $0) }
-        return true
+        return catalog.saveFamiliesAsTag(name: tag, familyIDs: families.map(\.id)) != nil
     }
 
     /// The Quick Collection row: candidates are added from a font row's
@@ -1739,8 +1738,9 @@ struct FontLibraryView: View, Equatable {
             reconcileSelection()
             // A second list can show the same family in the same window.
             // Quick Look must grow from this list's native lead row.
-            quickLook.sourceRowFrame = { [weak rowMotion] in
-                guard let table = rowMotion?.table, let window = table.window,
+            let motion = rowMotion
+            quickLook.sourceRowFrame = { [weak motion] in
+                guard let table = motion?.table, let window = table.window,
                       table.selectedRow >= 0 else { return nil }
                 let rect = table.rect(ofRow: table.selectedRow).intersection(table.visibleRect)
                 guard !rect.isEmpty else { return nil }
@@ -2303,10 +2303,11 @@ struct FontLibraryView: View, Equatable {
             get: { families.allSatisfy { catalog.hasTag(tag, in: $0) } },
             set: { isOn in
                 if isOn {
-                    let added = families.filter { catalog.addTag(tag, to: $0) }
+                    let added = families.filter { !catalog.hasTag(tag, in: $0) }
+                    catalog.saveFamiliesAsTag(name: tag, familyIDs: added.map(\.id))
                     AddFeedback.show(added, addedTo: .tag(tag), title: SidebarAddTarget.tag(tag).addedTitle)
                 } else {
-                    for family in families { catalog.removeTag(tag, from: family) }
+                    catalog.removeTag(tag, from: families)
                 }
             }
         )
@@ -2396,8 +2397,8 @@ enum LibraryRowMotion {
 /// ends, the pictures are where the table draws its rows, and the table
 /// shows again.
 @MainActor
-final class LibraryRowMotionState {
-    /// The list's table, found by `LibraryTableProbe`.
+final class LibraryRowMotionState: LibraryTableOwner {
+    /// The native table of this list.
     weak var table: NSTableView?
     private var stage: NSView?
     private var generation = 0

@@ -1,11 +1,16 @@
 import AppKit
 import SwiftUI
 
-@MainActor private final class RowCounter { var families = 0; var styles = 0 }
+@MainActor private final class RowCounter: LibraryTableOwner {
+    weak var table: NSTableView?
+    var families = 0
+    var styles = 0
+}
 
 @MainActor private struct LibraryListProbe: View {
     let rows: FontLibraryRows
     let counter: RowCounter
+    let state: LibraryViewState
 
     func family(_ family: FontFamily) -> some View {
         counter.families += 1
@@ -18,19 +23,25 @@ import SwiftUI
     }
 
     var body: some View {
-        List {
-            ForEach(rows.entries) { row in
-                FontLibraryRowContent(row: row, familyContent: family, styleContent: style)
-                    .frame(height: FontLibraryRowLayout.height(for: row, previewSize: 32, expanded: [], styles: []))
-                    .tag(row.id)
-            }
-        }
+        LibraryTableView(
+            rowIDs: rows.ids, datasetID: "library",
+            selection: Binding(get: { state.selection }, set: { state.selection = $0 }),
+            viewState: state, rowMotion: counter, topInset: 0, bottomInset: 0,
+            appearance: nil, hidesSelectionHighlight: false, isEmphasized: true, footerNote: nil,
+            fixedHeight: { _ in 48 },
+            topRowInset: { _ in 0 }, bottomRowInset: { _ in 0 }, showsBottomSeparator: { _ in true },
+            makeRowView: { index in
+                FontLibraryRowContent(row: rows.entries[index], familyContent: family, styleContent: style)
+            },
+            makeContextMenu: { _ in EmptyView() }
+        )
     }
 }
 
 @main struct LibraryListLazinessTests {
     @MainActor static func main() {
-        _ = NSApplication.shared
+        let app = NSApplication.shared
+        precondition(app.setActivationPolicy(.prohibited) || app.activationPolicy() == .prohibited)
         let faces = [
             FontFace(postScriptName: "Regular", styleName: "Regular", weight: 5,
                      fileURL: nil, isInstalled: true, isManaged: false),
@@ -94,6 +105,10 @@ import SwiftUI
         selectionState.focusNativeSelection(row: 0, selectedRows: IndexSet(integer: 0), rowIDs: selectionIDs)
         precondition(selectionState.focusedSelection == [expanded.ids[1]],
                      "Stale native selection notifications cannot redirect focus")
+        selectionState.reconcileVisibleSelection(with: Array(selectionIDs.prefix(2)))
+        precondition(selectionState.selection == Set(selectionIDs.prefix(2))
+                     && selectionState.inspectorSelection == [selectionIDs[1]],
+                     "Filtering the lead row keeps the inspector on a remaining selected row")
         selectionState.selection = [families[10].id]
         precondition(selectionState.focusedSelection == [families[10].id])
         selectionState.selection = []
@@ -109,11 +124,27 @@ import SwiftUI
         // No window is shown: discovering 10,002 row identities must not
         // execute every expensive preview builder before anything is visible.
         let counter = RowCounter()
-        let host = NSHostingView(rootView: LibraryListProbe(rows: expanded, counter: counter))
+        state.selection = Set(expanded.ids[1...2])
+        let host = NSHostingView(rootView: LibraryListProbe(rows: expanded, counter: counter, state: state))
+        host.sizingOptions = []
         host.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
         host.layoutSubtreeIfNeeded()
-        precondition(counter.families < 100 && counter.styles < 100,
-                     "List metadata enumeration must keep row contents lazy")
+        guard let table = counter.table else { preconditionFailure("The native table was not created") }
+        precondition(table.numberOfRows == expanded.ids.count && table.window == nil)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while state.focusedSelectionID == nil && ContinuousClock.now < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+        }
+        precondition(table.selectedRowIndexes == IndexSet(1...2) && table.selectedRow >= 0)
+        precondition(state.focusedSelectionID == expanded.ids[table.selectedRow],
+                     "Restored multiple selection must populate the inspector from AppKit's lead row")
+        for index in [0, 1, 9_999] {
+            let cell = table.view(atColumn: 0, row: index, makeIfNecessary: true)!
+            cell.frame = table.rect(ofRow: index)
+            cell.layoutSubtreeIfNeeded()
+        }
+        precondition((1..<100).contains(counter.families) && (1..<100).contains(counter.styles),
+                     "Requesting a few native cells must not build previews for the entire list")
         print("PASS: 10,002 row identities; \(counter.families) family and \(counter.styles) style builders before display")
         print("PASS: expansion, stable selection IDs, cached projection, filter change and selection reconciliation")
     }

@@ -78,15 +78,21 @@ final class QuickLookController {
         let library = NSApp.keyWindow
         // The zoom grows out of a picture of the page; the glyph page is read
         // first, so the picture is the grid rather than an empty page.
-        if glyphs,
-           let focused = viewState.focusedFace(catalog: catalog),
-           let face = focused.face ?? focused.family.previewFace,
-           chrome.glyphInventories[face.id] == nil {
-            if glyphLoadTask != nil, pendingGlyphFaceID == face.id {
+        if glyphs, let focused = viewState.focusedFace(catalog: catalog),
+           let face = focused.face ?? focused.family.previewFace {
+            let key = catalog.glyphInventoryKey(for: face)
+            if let inventory = chrome.glyphInventories[key] {
+                cancelPendingGlyphLoad()
+                chrome.tabInventory = inventory
+                present(catalog: catalog, viewState: viewState, settings: settings,
+                        glyphs: true, library: library, origin: origin)
+                return
+            }
+            if glyphLoadTask != nil, pendingGlyphKey == key {
                 return
             }
             cancelPendingGlyphLoad()
-            pendingGlyphFaceID = face.id
+            pendingGlyphKey = key
             preparingViewState = viewState
             viewState.isPreparingQuickLook = true
             let expectedFocus = viewState.focusedSelectionID
@@ -95,11 +101,18 @@ final class QuickLookController {
                 guard let self, !Task.isCancelled else { return }
                 viewState.isPreparingQuickLook = false
                 self.glyphLoadTask = nil
-                self.pendingGlyphFaceID = nil
+                self.pendingGlyphKey = nil
                 self.preparingViewState = nil
                 guard self.panel == nil,
                       viewState.focusedSelectionID == expectedFocus else { return }
-                self.chrome.store(inventory, for: face.id)
+                guard let current = viewState.focusedFace(catalog: catalog),
+                      let currentFace = current.face ?? current.family.previewFace else { return }
+                guard catalog.glyphInventoryKey(for: currentFace) == key else {
+                    self.show(catalog: catalog, viewState: viewState, settings: settings,
+                              glyphs: true, from: origin)
+                    return
+                }
+                self.chrome.store(inventory, for: key)
                 self.chrome.tabInventory = inventory
                 self.present(catalog: catalog, viewState: viewState, settings: settings,
                              glyphs: true, library: library, origin: origin)
@@ -113,13 +126,13 @@ final class QuickLookController {
 
     /// A glyph page being read before the panel opens on it.
     private var glyphLoadTask: Task<Void, Never>?
-    private var pendingGlyphFaceID: FontFace.ID?
+    private var pendingGlyphKey: GlyphInventoryKey?
     private weak var preparingViewState: LibraryViewState?
 
     private func cancelPendingGlyphLoad() {
         glyphLoadTask?.cancel()
         glyphLoadTask = nil
-        pendingGlyphFaceID = nil
+        pendingGlyphKey = nil
         preparingViewState?.isPreparingQuickLook = false
         preparingViewState = nil
     }
@@ -364,7 +377,7 @@ final class QuickLookController {
     /// `QuickLookPanel.makeFirstResponder`.)
     func settleKeyboard() {
         guard let panel, panel.isKeyWindow else { return }
-        panel.makeFirstResponder(nil)
+        _ = panel.makeFirstResponder(nil)
         returnKeyboard()
     }
 }
@@ -500,16 +513,16 @@ final class QuickLookChrome {
     /// back to a face or to its glyphs does not read the font again. Reading
     /// a font's character map walks every code point, long enough that the
     /// page would blank and spin each time. Kept across openings.
-    var glyphInventories: [FontFace.ID: GlyphInventory] = [:]
+    private(set) var glyphInventories: [GlyphInventoryKey: GlyphInventory] = [:]
     /// The last face's characters, which keep the group filter's choices in
     /// place while the next face's load.
     var tabInventory: GlyphInventory?
 
-    func store(_ inventory: GlyphInventory, for face: FontFace.ID) {
+    func store(_ inventory: GlyphInventory, for key: GlyphInventoryKey) {
         // A few dozen faces at most; the oldest are not tracked, so the whole
         // set is dropped once it grows past that.
         if glyphInventories.count >= 24 { glyphInventories = [:] }
-        glyphInventories[face] = inventory
+        glyphInventories[key] = inventory
     }
 }
 
@@ -805,10 +818,11 @@ private struct QuickLookView: View {
             if !mixes.isEmpty {
                 mixedPage(mixes)
             } else if let family, let face {
+                let key = catalog.glyphInventoryKey(for: face)
                 Group {
                     if chrome.showsGlyphs {
                         // Each cell blurs itself under the bar.
-                        glyphPage(face: face)
+                        glyphPage(face: face, key: key)
                             .transition(.opacity)
                     } else {
                         ScrollView {
@@ -846,15 +860,16 @@ private struct QuickLookView: View {
                 .overlay(alignment: .top) {
                     bar(family: family, face: face, choosesStyle: selected?.face == nil)
                 }
-                .task(id: chrome.showsGlyphs ? face.id : nil) {
+                .onChange(of: key) { glyphSelection = nil }
+                .task(id: chrome.showsGlyphs ? key : nil) {
                     guard chrome.showsGlyphs else { return }
                     let loaded: GlyphInventory
-                    if let known = chrome.glyphInventories[face.id] {
+                    if let known = chrome.glyphInventories[key] {
                         loaded = known
                     } else {
                         loaded = await catalog.glyphInventory(for: face)
-                        guard !Task.isCancelled else { return }
-                        chrome.store(loaded, for: face.id)
+                        guard !Task.isCancelled, catalog.glyphInventoryKey(for: face) == key else { return }
+                        chrome.store(loaded, for: key)
                     }
                     chrome.tabInventory = loaded
                     // A face without this group's characters has no tab for it.
@@ -1048,13 +1063,14 @@ private struct QuickLookView: View {
     /// The glyph page: the grid and, beside it at half its width, the
     /// selected glyph's detail. The bar floats over
     /// both, so the detail starts below it.
-    private func glyphPage(face: FontFace) -> some View {
+    private func glyphPage(face: FontFace, key: GlyphInventoryKey) -> some View {
         GeometryReader { proxy in
             HStack(spacing: 0) {
                 // Each cell blurs itself under the bar.
-                GlyphGrid(catalog: catalog, face: face, inventory: chrome.glyphInventories[face.id],
+                GlyphGrid(catalog: catalog, face: face, inventory: chrome.glyphInventories[key],
                           block: glyphBlock, query: glyphQuery, selection: $glyphSelection,
                           topInset: Self.barHeight)
+                    .id(key)
                     .frame(width: (proxy.size.width * 2 / 3).rounded())
                 Rectangle()
                     .fill(textColor.opacity(0.12))

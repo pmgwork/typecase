@@ -307,6 +307,9 @@ final class LibraryViewState {
         } else if selection.isEmpty, let first = ids.first {
             selection = [first]
         }
+        if focusedSelectionID == nil, selection.count > 1 {
+            focusedSelectionID = ids.last(where: selection.contains)
+        }
     }
 
     // MARK: - Character coverage
@@ -393,8 +396,14 @@ final class LibraryViewState {
         guard !catalog.familyIDs.isEmpty else { return }
         // A saved pair is selected from its own section, so its id stays valid
         // alongside the family ids.
-        let selectable = catalog.familyIDs.union(catalog.mixedPairs.map(\.selectionID))
-        selection.formIntersection(selectable)
+        let pairs = Set(catalog.mixedPairs.map(\.selectionID))
+        let retained = Set(selection.compactMap { id -> String? in
+            if catalog.familyIDs.contains(id) || pairs.contains(id) { return id }
+            guard let style = StyleSelectionID.parse(id),
+                  let family = catalog.familyByID[style.familyID] else { return nil }
+            return family.faces.contains { $0.postScriptName == style.postScriptName } ? id : family.id
+        })
+        if selection != retained { selection = retained }
         if selection.isEmpty, let first = catalog.families.first?.id {
             selection = [first]
         }

@@ -2,7 +2,7 @@ import Foundation
 
 @main
 struct DuplicateCleanupTests {
-    static func main() {
+    static func main() throws {
         func file(_ name: String, _ names: Set<String>, protected: Bool = false) -> DuplicateCleanupFile {
             DuplicateCleanupFile(url: URL(fileURLWithPath: "/fixtures/\(name)"), names: names,
                                  protectionReason: protected ? "In Use" : nil, size: 100, modified: nil, isActive: protected)
@@ -47,6 +47,26 @@ struct DuplicateCleanupTests {
         precondition(DuplicateCleanupPolicy.canRemove(Set(withLocked.map(\.url)), from: opened), "Unlocked copies allow explicit removal of all copies")
         let fixed = DuplicateCleanupPolicy.unlocking([active.url], in: files)
         precondition(fixed == files, "Only unlockable copies unlock")
+        let manager = FileManager.default
+        let folder = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: folder) }
+        let copy = folder.appendingPathComponent("Keep.ttf").standardizedFileURL
+        try manager.copyItem(at: URL(fileURLWithPath: "/System/Library/Fonts/Supplemental/Arial.ttf"), to: copy)
+        let values = try copy.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey,
+                                                        .attributeModificationDateKey])
+        let kept = DuplicateCleanupFile(url: copy, names: ["ArialMT"], protectionReason: nil,
+                                        size: Int64(values.fileSize!), modified: values.contentModificationDate,
+                                        attributesModified: values.attributeModificationDate)
+        let taken = file("Take.ttf", ["ArialMT"])
+        func canKeepFace() -> Bool {
+            DuplicateCleanupPolicy.stillHasSurvivors(for: ["ArialMT"], excluding: [taken.url], in: [kept, taken])
+        }
+        precondition(canKeepFace())
+        try manager.removeItem(at: copy)
+        precondition(!canKeepFace(), "An old scan cannot vouch for a copy deleted during confirmation")
+        try manager.copyItem(at: URL(fileURLWithPath: "/System/Library/Fonts/Optima.ttc"), to: copy)
+        precondition(!canKeepFace(), "Replacing the surviving file must invalidate the old confirmation")
         print("PASS: explicit removal, unique-face warnings, unlocking, and protected copies")
     }
 }

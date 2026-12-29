@@ -33,8 +33,40 @@ private struct SpecimenProbe: View {
 }
 
 @main struct CachedSpecimenLineTests {
+    /// Compare the rendered ink with an unconstrained reference rather than
+    /// guessing how many points of padding an italic face will need.
+    @MainActor private static func checkItalicInk() {
+        let font = NSFont(name: "TimesNewRomanPS-ItalicMT", size: 72)!
+        let layout = CachedSpecimenLine(text: "f", font: font)
+        let image = layout.image(fitting: 1000, height: 108, red: 0, green: 0, blue: 0, alpha: 1, scale: 2)!
+        let context = CGContext(data: nil, width: 600, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                                    | CGImageByteOrderInfo.order32Host.rawValue)!
+        context.scaleBy(x: 2, y: 2)
+        context.translateBy(x: 100, y: (108 - layout.ascent + layout.descent) / 2)
+        context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        CTLineDraw(layout.line, context)
+        func ink(_ bitmap: CGImage) -> Int {
+            let data = bitmap.dataProvider!.data!
+            return withExtendedLifetime(data) {
+                let bytes = CFDataGetBytePtr(data)!
+                var count = 0
+                for y in 0..<bitmap.height {
+                    for x in 0..<bitmap.width where bytes[y * bitmap.bytesPerRow + 4 * x + 3] > 16 {
+                        count += 1
+                    }
+                }
+                return count
+            }
+        }
+        let reference = ink(context.makeImage()!)
+        precondition(reference > 0 && ink(image) == reference, "Preserve both overhanging ends of the italic f")
+    }
+
     @MainActor static func main() throws {
         _ = NSApplication.shared
+        checkItalicInk()
         let text = "Hamburgefonts office ffi 日本語 👩🏽‍💻"
         func resolve(_ size: CGFloat = 32) -> CachedSpecimenLine {
             CachedSpecimenLine.resolve(text: text, name: "Helvetica", fileURL: nil, size: size, variations: nil)

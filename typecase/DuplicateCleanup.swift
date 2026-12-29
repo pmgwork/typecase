@@ -1,3 +1,4 @@
+import CoreText
 import Foundation
 
 /// File-level cleanup tracks every face, including unique faces in collections.
@@ -7,6 +8,7 @@ nonisolated struct DuplicateCleanupFile: Identifiable, Hashable, Sendable {
     var protectionReason: String?
     let size: Int64
     let modified: Date?
+    var attributesModified: Date?
     /// Loaded by Core Text. A copy TypeCase activated has no protection reason:
     /// cleanup turns it off before moving it.
     var isActive = false
@@ -18,6 +20,20 @@ nonisolated struct DuplicateCleanupFile: Identifiable, Hashable, Sendable {
     var needsFolderAccess = false
 
     var id: URL { url }
+
+    /// Never let an old scan or URL resource cache vouch for a surviving copy.
+    func namesOnDisk() -> Set<String> {
+        let path = URL(fileURLWithPath: url.path)
+        guard path.resolvingSymlinksInPath() == path,
+              let values = try? path.resourceValues(forKeys: [
+                .isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey
+              ]),
+              values.isRegularFile == true, values.fileSize.map(Int64.init) == size,
+              values.contentModificationDate == modified, values.attributeModificationDate == attributesModified,
+              let descriptors = CTFontManagerCreateFontDescriptorsFromURL(path as CFURL) as? [CTFontDescriptor]
+        else { return [] }
+        return Set(descriptors.compactMap { CTFontDescriptorCopyAttribute($0, kCTFontNameAttribute) as? String })
+    }
 }
 
 nonisolated enum DuplicateCleanupPolicy {
@@ -45,5 +61,17 @@ nonisolated enum DuplicateCleanupPolicy {
         let removingNames = Set(files.filter { selected.contains($0.url) }.flatMap(\.names))
         let survivingNames = Set(files.filter { !selected.contains($0.url) }.flatMap(\.names))
         return removingNames.subtracting(survivingNames)
+    }
+
+    /// Only faces the confirmation did not warn about require a readable copy.
+    /// Opening just the files that could supply one keeps large libraries cheap.
+    static func stillHasSurvivors(for required: Set<String>, excluding selected: Set<URL>,
+                                  in files: [DuplicateCleanupFile]) -> Bool {
+        var remaining = required
+        for file in files where !selected.contains(file.url) && !file.names.isDisjoint(with: remaining) {
+            remaining.subtract(file.namesOnDisk())
+            if remaining.isEmpty { return true }
+        }
+        return remaining.isEmpty
     }
 }

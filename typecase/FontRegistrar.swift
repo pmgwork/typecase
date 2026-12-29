@@ -29,6 +29,8 @@ nonisolated struct FontRegistrationOutcome: Sendable {
     let names: Set<String>
     let succeeded: Bool
     let errorDescription: String?
+    /// The state after the request, including any attempt to restore a previous registration.
+    let scope: CTFontManagerScope
 }
 
 /// A batch error can name multiple files. Unattributed errors fail the whole
@@ -41,6 +43,7 @@ nonisolated struct FontRegistrationFailure: Sendable {
 nonisolated struct FontRegistrationBackend: Sendable {
     var scope: @Sendable (URL) -> CTFontManagerScope
     var update: @Sendable ([URL], Bool, CTFontManagerScope) async -> [FontRegistrationFailure]
+    var unregisterSessionAtQuit: (@Sendable (URL) -> Bool)?
 
     static let coreText = Self(
         scope: { CTFontManagerGetScopeForURL($0 as CFURL) },
@@ -67,7 +70,8 @@ nonisolated struct FontRegistrationBackend: Sendable {
                     CTFontManagerUnregisterFontURLs(urls as CFArray, scope, handler)
                 }
             }
-        }
+        },
+        unregisterSessionAtQuit: { CTFontManagerUnregisterFontsForURL($0 as CFURL, .session, nil) }
     )
 }
 
@@ -98,6 +102,13 @@ actor FontRegistrar {
         self.backend = backend
     }
 
+    nonisolated func scope(for url: URL) -> CTFontManagerScope { backend.scope(url) }
+
+    nonisolated func removeSessionAtQuit(_ url: URL) -> Bool {
+        guard backend.scope(url) == .session else { return true }
+        return backend.unregisterSessionAtQuit?(url) == true
+    }
+
     func synchronize(_ actions: [FontRegistrationAction]) async -> [FontRegistrationOutcome] {
         guard !actions.isEmpty else { return [] }
         var results: [Int: FontRegistrationOutcome] = [:]
@@ -105,6 +116,7 @@ actor FontRegistrar {
         // in, so removals are grouped by the font's current scope.
         var unregister: [CTFontManagerScope: [Int]] = [:]
         var register: [CTFontManagerScope: [Int]] = [:]
+        var replaced: [Int: CTFontManagerScope] = [:]
         for (index, action) in actions.enumerated() {
             let current = backend.scope(action.url)
             if action.enabled {
@@ -113,7 +125,10 @@ actor FontRegistrar {
                 } else {
                     // A refresh, or a move between a temporary and a lasting
                     // activation, removes the old registration first.
-                    if current.isRegistered { unregister[current, default: []].append(index) }
+                    if current.isRegistered {
+                        unregister[current, default: []].append(index)
+                        replaced[index] = current
+                    }
                     register[action.scope, default: []].append(index)
                 }
             } else if current.isRegistered {
@@ -128,6 +143,7 @@ actor FontRegistrar {
                 let result = outcome(actions[index], failures: failures)
                 // Failed refresh unregistration must not be reported as a
                 // successful registration of the replacement file.
+                if !result.succeeded { replaced.removeValue(forKey: index) }
                 if !actions[index].enabled || !result.succeeded { results[index] = result }
             }
         }
@@ -136,6 +152,28 @@ actor FontRegistrar {
             guard !pending.isEmpty else { continue }
             let failures = await backend.update(pending.map { actions[$0].url }, true, scope)
             for index in pending { results[index] = outcome(actions[index], failures: failures) }
+        }
+        // Only restore files that we actually removed. Keep the original error
+        // even when the old scope can be restored successfully.
+        var rollback: [CTFontManagerScope: [Int]] = [:]
+        for index in actions.indices {
+            guard let original = replaced[index], let result = results[index],
+                  !result.succeeded, !result.scope.isRegistered else { continue }
+            rollback[original, default: []].append(index)
+        }
+        for (scope, indices) in rollback {
+            let failures = await backend.update(indices.map { actions[$0].url }, true, scope)
+            for index in indices {
+                guard let original = results[index] else { continue }
+                let restored = outcome(actions[index], failures: failures)
+                let detail = restored.errorDescription == original.errorDescription ? nil : restored.errorDescription
+                results[index] = FontRegistrationOutcome(
+                    url: original.url, names: original.names, succeeded: false,
+                    errorDescription: [original.errorDescription, detail]
+                        .compactMap { $0 }.joined(separator: "\n"),
+                    scope: restored.succeeded ? scope : restored.scope
+                )
+            }
         }
         return actions.indices.compactMap { results[$0] }
     }
@@ -160,7 +198,8 @@ actor FontRegistrar {
         return FontRegistrationOutcome(
             url: action.url, names: action.names,
             succeeded: messages.isEmpty,
-            errorDescription: messages.isEmpty ? nil : messages.joined(separator: "\n")
+            errorDescription: messages.isEmpty ? nil : messages.joined(separator: "\n"),
+            scope: messages.isEmpty ? (action.enabled ? action.scope : .none) : backend.scope(action.url)
         )
     }
 }
