@@ -139,15 +139,23 @@ final class FontResolver {
     nonisolated static func backgroundVariableInfo(
         postScriptName: String, fileURL: URL?, size: CGFloat
     ) -> VariableFontInfo? {
+        backgroundFont(postScriptName: postScriptName, fileURL: fileURL, size: size).flatMap(variationInfo)
+    }
+
+    /// Resolve an unmodified face without touching the main-actor caches.
+    /// A preview must use the requested file even if a namesake is registered.
+    nonisolated static func backgroundFont(
+        postScriptName: String, fileURL: URL?, size: CGFloat
+    ) -> CTFont? {
         if let registered = registeredFont(postScriptName, fileURL: fileURL, size: size) {
-            return variationInfo(for: registered)
+            return registered
         }
         guard let fileURL,
               let descriptors = CTFontManagerCreateFontDescriptorsFromURL(fileURL as CFURL) as? [CTFontDescriptor],
-              let descriptor = descriptors.first(where: {
+              let descriptor = descriptors.last(where: {
                   (CTFontDescriptorCopyAttribute($0, kCTFontNameAttribute) as? String) == postScriptName
               }) else { return nil }
-        return variationInfo(for: CTFontCreateWithFontDescriptor(descriptor, size, nil))
+        return CTFontCreateWithFontDescriptor(descriptor, size, nil)
     }
 
     nonisolated private static func variationInfo(for font: CTFont) -> VariableFontInfo? {

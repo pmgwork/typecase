@@ -4,7 +4,9 @@ import CoreText
 
 /// A shaped single line is independent of the current viewport width.
 /// Resizing only asks Core Text for tail truncation when the line cannot fit.
-@MainActor final class CachedSpecimenLine {
+/// A new line can be prepared by one background task, then transferred to
+/// the UI. Mutable Core Text variants never cross an isolation boundary again.
+nonisolated final class CachedSpecimenLine {
     private struct Key: Hashable {
         let text: String
         let name: String?
@@ -13,11 +15,11 @@ import CoreText
         let variations: [UInt32: Double]?
         let revision: Int
     }
-    private static var cache = BoundedCache<Key, CachedSpecimenLine>(
+    @MainActor private static var cache = BoundedCache<Key, CachedSpecimenLine>(
         countLimit: 1024, costLimit: 2_000_000
     )
 
-    static func resolve(text: String, name: String?, fileURL: URL?, size: CGFloat,
+    @MainActor static func resolve(text: String, name: String?, fileURL: URL?, size: CGFloat,
                         variations: [UInt32: Double]?) -> CachedSpecimenLine {
         let resolver = FontResolver.shared
         let key = Key(text: text, name: name, fileURL: fileURL, size: size,
@@ -29,13 +31,52 @@ import CoreText
         return value
     }
 
+    /// The last measured specimen in a table provides the dimensions and
+    /// resolved ink for the next rows. Every field is checked on the normal
+    /// cache path, so a resize or appearance change just misses the cache.
+    struct Viewport: Sendable {
+        let width: CGFloat
+        let height: CGFloat
+        let red: Float
+        let green: Float
+        let blue: Float
+        let alpha: Float
+        let scale: CGFloat
+    }
+
+    @MainActor static func prefetch(text: String, face: FontFace, size: CGFloat, viewport: Viewport) async {
+        let key = Key(text: text, name: face.postScriptName, fileURL: face.fileURL, size: size,
+                      variations: nil, revision: FontResolver.shared.revision)
+        guard !Task.isCancelled, cache.value(forKey: key) == nil,
+              let (layout, imageKey, image) = await renderPreview(key, viewport),
+              !Task.isCancelled, key.revision == FontResolver.shared.revision,
+              cache.value(forKey: key) == nil else { return }
+        cache.insert(layout, forKey: key, cost: max(1, text.utf16.count * 16))
+        images.insert(image, forKey: imageKey, cost: image.bytesPerRow * image.height)
+    }
+
+    @concurrent private static func renderPreview(
+        _ key: Key, _ viewport: Viewport
+    ) async -> sending (CachedSpecimenLine, ImageKey, CGImage)? {
+        guard !Task.isCancelled, let name = key.name,
+              let font = FontResolver.backgroundFont(postScriptName: name, fileURL: key.fileURL, size: key.size)
+        else { return nil }
+        let layout = CachedSpecimenLine(text: key.text, font: font as NSFont)
+        guard !Task.isCancelled, let (imageKey, line) = layout.imageRequest(viewport),
+              let image = layout.draw(line, in: viewport) else { return nil }
+        return (layout, imageKey, image)
+    }
+
     let line: CTLine
     let width: CGFloat
     let ascent: CGFloat
     let descent: CGFloat
     private let text: String
     private let attributes: [NSAttributedString.Key: Any]
-    private let tokenWidth: CGFloat
+    private lazy var token = CTLineCreateWithAttributedString(
+        NSAttributedString(string: "…", attributes: attributes)
+    )
+    private lazy var tokenWidth = CGFloat(CTLineGetTypographicBounds(token, nil, nil, nil))
 
     /// Which line is drawn: the whole specimen, or the specimen cut after a
     /// UTF-16 offset. A live resize moves through a handful of cuts, so
@@ -54,6 +95,7 @@ import CoreText
     private lazy var cutPoints: [(offset: Int, x: CGFloat)]? = makeCutPoints()
 
     private struct ImageKey: Hashable {
+        let lineID: UUID
         let variant: Variant
         let height: Int
         let red: Float
@@ -62,7 +104,12 @@ import CoreText
         let alpha: Float
         let scale: CGFloat
     }
-    private var images = BoundedCache<ImageKey, CGImage>(countLimit: 8)
+    // Share a bitmap budget across fonts and viewport sizes. A unique
+    // identity prevents stale hits after a line is evicted and recreated.
+    private let lineID = UUID()
+    @MainActor private static var images = BoundedCache<ImageKey, CGImage>(
+        countLimit: 1024, costLimit: 64 * 1024 * 1024
+    )
 
     init(text: String, font: NSFont) {
         let attributes: [NSAttributedString.Key: Any] = [
@@ -72,12 +119,9 @@ import CoreText
         self.text = text
         self.attributes = attributes
         line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
-        let token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
-        width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        tokenWidth = CGFloat(CTLineGetTypographicBounds(token, nil, nil, nil))
         var ascent: CGFloat = 0
         var descent: CGFloat = 0
-        CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+        width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
         self.ascent = ascent
         self.descent = descent
     }
@@ -88,20 +132,35 @@ import CoreText
 
     /// The specimen rasterized at its own width, for a view that clips it to
     /// the available width. Widths that share a cut share one image.
-    func image(fitting availableWidth: CGFloat, height: CGFloat,
+    @MainActor func image(fitting availableWidth: CGFloat, height: CGFloat,
                red: Float, green: Float, blue: Float, alpha: Float, scale: CGFloat) -> CGImage? {
-        guard height.isFinite, height > 0, scale.isFinite, scale > 0,
-              let (variant, line) = variant(fitting: availableWidth) else { return nil }
+        let viewport = Viewport(width: availableWidth, height: height, red: red, green: green,
+                                blue: blue, alpha: alpha, scale: scale)
+        guard let (key, line) = imageRequest(viewport) else { return nil }
+        if let hit = Self.images.value(forKey: key) { return hit }
+        guard let image = draw(line, in: viewport) else { return nil }
+        Self.images.insert(image, forKey: key, cost: image.bytesPerRow * image.height)
+        return image
+    }
+
+    private func imageRequest(_ viewport: Viewport) -> (ImageKey, CTLine)? {
+        guard viewport.height.isFinite, viewport.height > 0, viewport.scale.isFinite, viewport.scale > 0,
+              let (variant, line) = variant(fitting: viewport.width) else { return nil }
         let key = ImageKey(
-            variant: variant, height: max(1, Int(ceil(height))),
-            red: red, green: green, blue: blue, alpha: alpha, scale: scale
+            lineID: lineID, variant: variant, height: max(1, Int(ceil(viewport.height))),
+            red: viewport.red, green: viewport.green, blue: viewport.blue, alpha: viewport.alpha, scale: viewport.scale
         )
-        if let hit = images.value(forKey: key) { return hit }
+        return (key, line)
+    }
+
+    private func draw(_ line: CTLine, in viewport: Viewport) -> CGImage? {
+        let scale = viewport.scale
+        let height = viewport.height
         // Advances exclude ink outside the first and last glyph's bearings.
         // Translate by whole points to preserve the original pixel alignment.
         let drawing = placement(of: line, height: height)
         let pixelWidth = max(1, Int(ceil((drawing.right - drawing.left + 2) * scale)))
-        let pixelHeight = max(1, Int(ceil(CGFloat(key.height) * scale)))
+        let pixelHeight = max(1, Int(ceil(ceil(height) * scale)))
         guard let context = CGContext(
             data: nil, width: pixelWidth, height: pixelHeight,
             bitsPerComponent: 8, bytesPerRow: 0,
@@ -109,15 +168,13 @@ import CoreText
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGImageByteOrderInfo.order32Host.rawValue
         ) else { return nil }
         context.scaleBy(x: scale, y: scale)
-        context.setFillColor(CGColor(red: CGFloat(red), green: CGFloat(green),
-                                     blue: CGFloat(blue), alpha: CGFloat(alpha)))
+        context.setFillColor(CGColor(red: CGFloat(viewport.red), green: CGFloat(viewport.green),
+                                     blue: CGFloat(viewport.blue), alpha: CGFloat(viewport.alpha)))
         context.translateBy(x: -drawing.left, y: drawing.baseline)
         context.scaleBy(x: drawing.factor, y: drawing.factor)
         context.textMatrix = .identity
         CTLineDraw(line, context)
-        guard let cgImage = context.makeImage() else { return nil }
-        images.insert(cgImage, forKey: key)
-        return cgImage
+        return context.makeImage()
     }
 
     struct Placement {
@@ -149,7 +206,6 @@ import CoreText
         guard let cuts = cutPoints else {
             let key = Variant.width(Int(floor(availableWidth)))
             if let hit = variants.value(forKey: key) { return (key, hit) }
-            let token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
             guard let result = CTLineCreateTruncatedLine(line, Double(floor(availableWidth)), .end, token) else {
                 return nil
             }

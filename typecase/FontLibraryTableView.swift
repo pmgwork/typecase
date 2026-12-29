@@ -7,6 +7,19 @@ import UniformTypeIdentifiers
     var table: NSTableView? { get set }
 }
 
+/// Values captured outside the hosted row's observation scope. Each row
+/// observes the catalog, preview settings and text directly in its own body.
+struct LibraryRowPresentation: Equatable {
+    let revision: UInt64
+    let background: Color?
+    let selectionTint: Color?
+    let activationTint: Color
+    let isColumnRevealing: Bool
+    let showsInspector: Bool
+}
+
+typealias LibraryRowPrefetch = @MainActor @Sendable (Int) async -> Void
+
 /// Native `NSTableView` backing the library and mixed-pair lists.
 ///
 /// Using AppKit's table directly avoids SwiftUI `List`'s per-frame layout pass
@@ -24,6 +37,10 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
     let hidesSelectionHighlight: Bool
     let isEmphasized: Bool
     let footerNote: String?
+    let metrics: LibraryRowMetrics
+    var presentation: LibraryRowPresentation? = nil
+    var prefetchRow: LibraryRowPrefetch? = nil
+    var prefetchDetails: LibraryRowPrefetch? = nil
     let fixedHeight: (Int) -> CGFloat?
     let topRowInset: (Int) -> CGFloat
     let bottomRowInset: (Int) -> CGFloat
@@ -90,7 +107,7 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
         let previousDataset = coordinator.datasetID
         let previousRowIDs = coordinator.rowIDs
         let previousFooterNote = coordinator.footerNote
-        let previousFixedHeights = coordinator.cachedFixedHeights
+        let previous = coordinator.parent
         coordinator.parent = self
         rowMotion.table = coordinator.tableView
 
@@ -100,13 +117,16 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
 
         let datasetChanged = previousDataset != datasetID
         let rowsChanged = previousRowIDs != rowIDs || previousFooterNote != footerNote
-        let nextFixedHeights = (0..<rowIDs.count).map { fixedHeight($0) }
-        let heightsChanged = previousFixedHeights != nextFixedHeights
+        let changedIndexes = coordinator.layout.update(
+            ids: rowIDs, rowsChanged: rowsChanged, metrics: metrics, fixedHeight: fixedHeight
+        )
 
+        let selected = selection
+        let previousSelection = coordinator.renderedSelection
+        coordinator.renderedSelection = selected
         coordinator.datasetID = datasetID
         coordinator.rowIDs = rowIDs
         coordinator.footerNote = footerNote
-        coordinator.cachedFixedHeights = nextFixedHeights
         if rowsChanged {
             coordinator.dynamicHeights.removeAll(keepingCapacity: true)
         }
@@ -117,25 +137,32 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
 
             if datasetChanged || rowsChanged {
                 table.reloadData()
-                coordinator.syncSelection(from: selection)
             } else {
-                if heightsChanged {
-                    let changedIndexes = IndexSet(
-                        (0..<rowIDs.count).filter { previousFixedHeights[$0] != nextFixedHeights[$0] }
-                    )
-                    if !changedIndexes.isEmpty {
-                        table.noteHeightOfRows(withIndexesChanged: changedIndexes)
-                    }
+                if !changedIndexes.isEmpty {
+                    table.noteHeightOfRows(withIndexesChanged: changedIndexes)
                 }
-                coordinator.updateVisibleRows()
-                coordinator.syncSelection(from: selection)
+                if presentation == nil || previous.presentation != presentation
+                    || previous.metrics != metrics || previous.viewState !== viewState
+                    || previous.hidesSelectionHighlight != hidesSelectionHighlight
+                    || previous.isEmphasized != isEmphasized {
+                    coordinator.updateVisibleRows()
+                } else if selected != previousSelection {
+                    coordinator.updateVisibleRows(changedSelection: previousSelection.symmetricDifference(selected))
+                }
             }
+            coordinator.syncSelection(from: selected)
         }
 
         coordinator.syncInsets(scrollToTop: datasetChanged)
+        if previous.presentation?.showsInspector != presentation?.showsInspector
+            || previous.presentation?.revision != presentation?.revision {
+            coordinator.scheduleDetails()
+        }
     }
 
     static func dismantleNSView(_ scrollView: LibraryScrollView, coordinator: Coordinator) {
+        coordinator.prefetchTask?.cancel()
+        coordinator.detailTask?.cancel()
         if coordinator.parent.rowMotion.table === coordinator.tableView {
             coordinator.parent.rowMotion.table = nil
         }
@@ -148,9 +175,14 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
         weak var tableView: LibraryNSTableView?
         var datasetID: AnyHashable?
         var rowIDs: [FontFamily.ID] = []
+        var renderedSelection: Set<FontFamily.ID> = []
         var footerNote: String?
-        var cachedFixedHeights: [CGFloat?] = []
+        var layout = LibraryTableLayout()
         var dynamicHeights: [FontFamily.ID: CGFloat] = [:]
+        var prefetchTask: Task<Void, Never>?
+        var detailTask: Task<Void, Never>?
+        private var needsPrefetch = false
+        private var lastFirstRow = 0
         private var isSyncingSelectionFromApp = false
         private var hasConfiguredInitialInsets = false
         private var lastTopInset: CGFloat = -1
@@ -173,7 +205,7 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
             guard row >= 0, row < rowIDs.count else { return 44 }
             let top = parent.topRowInset(row)
             let bottom = parent.bottomRowInset(row)
-            if let fixed = cachedFixedHeights[row] ?? parent.fixedHeight(row) {
+            if let fixed = layout.heights[row] {
                 return max(1, top + fixed + bottom)
             }
             let id = rowIDs[row]
@@ -208,12 +240,73 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
             }
             guard row >= 0, row < rowIDs.count else { return nil }
             let identifier = NSUserInterfaceItemIdentifier("LibraryCell")
-            let host = (tableView.makeView(withIdentifier: identifier, owner: nil) as? CellHostingView<RowView>)
-                ?? CellHostingView(rootView: makeWrappedCell(at: row))
+            requestPrefetch()
+            let cell = makeWrappedCell(at: row)
+            if let host = tableView.makeView(withIdentifier: identifier, owner: nil) as? CellHostingView<RowView> {
+                host.rootView = cell
+                return host
+            }
+            let host = CellHostingView(rootView: cell)
             host.identifier = identifier
             host.sizingOptions = []
-            host.rootView = makeWrappedCell(at: row)
             return host
+        }
+
+        /// Coalesce cells requested in one layout pass. A jump discards
+        /// the rest of the old range after the current batch finishes.
+        private func requestPrefetch() {
+            guard parent.prefetchRow != nil else { return }
+            if !needsPrefetch { scheduleDetails() }
+            needsPrefetch = true
+            guard prefetchTask == nil else { return }
+            prefetchTask = Task(priority: .utility) { [weak self] in
+                guard let self else { return }
+                defer { self.prefetchTask = nil }
+                while self.needsPrefetch, !Task.isCancelled, let table = self.tableView,
+                      let prefetch = self.parent.prefetchRow {
+                    self.needsPrefetch = false
+                    let visible = table.rows(in: table.visibleRect)
+                    guard visible.location != NSNotFound, visible.length > 0 else { return }
+                    let delta = visible.location - self.lastFirstRow
+                    self.lastFirstRow = visible.location
+                    let count = min(visible.length, 10)
+                    let direction = delta >= 0 ? 1 : -1
+                    let start = delta >= 0 ? NSMaxRange(visible) : visible.location - 1
+                    let indices = self.rowIDs.indices
+                    // A fast scroll exposes several rows per frame. Prepare
+                    // at most two at a time, never more than one screen ahead.
+                    let batchSize = abs(delta) > 1 ? 2 : 1
+                    for step in stride(from: 0, to: count, by: batchSize) {
+                        guard !self.needsPrefetch, !Task.isCancelled else { break }
+                        let row = start + step * direction
+                        guard indices.contains(row) else { break }
+                        if batchSize == 2, step + 1 < count, indices.contains(row + direction) {
+                            async let next: Void = prefetch(row + direction)
+                            await prefetch(row)
+                            await next
+                        } else {
+                            await prefetch(row)
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Only read metadata for rows the user paused on. Rapid scrolling
+        /// cancels the delay, and closing the inspector stops the batch.
+        func scheduleDetails() {
+            detailTask?.cancel()
+            guard parent.presentation?.showsInspector == true else { return }
+            detailTask = Task(priority: .utility) { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(75)) } catch { return }
+                guard let self, let table = self.tableView, let prefetch = self.parent.prefetchDetails else { return }
+                let visible = table.rows(in: table.visibleRect)
+                guard self.rowIDs.indices.contains(visible.location) else { return }
+                for row in visible.location..<min(NSMaxRange(visible), self.rowIDs.count) {
+                    guard !Task.isCancelled else { return }
+                    await prefetch(row)
+                }
+            }
         }
 
         func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
@@ -270,16 +363,13 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
 
         func syncSelection(from selection: Set<FontFamily.ID>) {
             guard let tableView else { return }
-            var targetIndexes = IndexSet()
-            for (index, id) in rowIDs.enumerated() where selection.contains(id) {
-                targetIndexes.insert(index)
-            }
+            let targetIndexes = layout.indexes(for: selection)
             if tableView.selectedRowIndexes != targetIndexes {
                 isSyncingSelectionFromApp = true
                 tableView.selectRowIndexes(targetIndexes, byExtendingSelection: false)
                 isSyncingSelectionFromApp = false
+                updateVisibleRowSelectionStates()
             }
-            updateVisibleRowSelectionStates()
             // The selection notification was suppressed while restoring rows.
             // Read the resulting lead after the SwiftUI update, unless a later
             // selection or a user gesture has already supplied one.
@@ -294,21 +384,33 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
             }
         }
 
-        func updateVisibleRows() {
+        func updateVisibleRows(changedSelection: Set<FontFamily.ID>? = nil) {
             guard let tableView else { return }
             tableView.enumerateAvailableRowViews { rowView, row in
-                if let libraryRowView = rowView as? LibraryNSTableRowView {
+                guard row >= 0, row < rowIDs.count else { return }
+                if let changedSelection {
+                    guard changedSelection.contains(rowIDs[row])
+                        || styleHighlightChanged(at: row, changes: changedSelection) else { return }
+                } else if let libraryRowView = rowView as? LibraryNSTableRowView {
                     configureRowView(libraryRowView, at: row)
                 }
-                guard row >= 0, row < rowIDs.count else { return }
                 if let host = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? CellHostingView<RowView> {
                     host.rootView = makeWrappedCell(at: row)
                 }
             }
         }
 
+        // Adjacent selected styles join into one highlight. Selecting the
+        // family also changes the highlight of every style underneath it.
+        private func styleHighlightChanged(at row: Int, changes: Set<FontFamily.ID>) -> Bool {
+            guard !parent.metrics.styles.isEmpty, let style = StyleSelectionID.parse(rowIDs[row]) else { return false }
+            return changes.contains(style.familyID)
+                || (row > 0 && changes.contains(rowIDs[row - 1]))
+                || (row + 1 < rowIDs.count && changes.contains(rowIDs[row + 1]))
+        }
+
         private func updateVisibleRowSelectionStates() {
-            guard let tableView else { return }
+            guard !parent.hidesSelectionHighlight, let tableView else { return }
             tableView.enumerateAvailableRowViews { rowView, _ in
                 rowView.needsDisplay = true
             }
@@ -324,9 +426,11 @@ struct LibraryTableView<RowView: View, ContextMenuContent: View>: NSViewRepresen
 
         private func makeWrappedCell(at row: Int) -> LibraryTableCell<RowView> {
             let id = rowIDs[row]
-            let isDynamic = (cachedFixedHeights[row] ?? parent.fixedHeight(row)) == nil
+            let isDynamic = layout.heights[row] == nil
             return LibraryTableCell(
-                rowID: id,
+                // Keep the SwiftUI hierarchy alive when a collapsed cell is
+                // recycled. Expanded rows own asynchronous, family-specific state.
+                rowID: parent.presentation == nil || parent.metrics.expanded.contains(id) ? id : nil,
                 topInset: parent.topRowInset(row),
                 bottomInset: parent.bottomRowInset(row),
                 isDynamicHeight: isDynamic,
@@ -409,7 +513,7 @@ private struct LibraryFooterNoteView: View {
 }
 
 private struct LibraryTableCell<Content: View>: View {
-    let rowID: FontFamily.ID
+    let rowID: FontFamily.ID?
     let topInset: CGFloat
     let bottomInset: CGFloat
     let isDynamicHeight: Bool

@@ -34,6 +34,7 @@ nonisolated enum LibrarySortOrder: String, CaseIterable, Identifiable, Sendable 
 final class LibraryViewState {
     var selection: Set<FontFamily.ID> = [] {
         didSet {
+            validatedRows = nil
             // Programmatic changes have no native lead row yet. Keep the
             // current focus if possible; a single selection is unambiguous.
             if selection.count == 1 {
@@ -45,6 +46,8 @@ final class LibraryViewState {
     }
     /// AppKit's lead row, independent of the unordered set of selected IDs.
     private(set) var focusedSelectionID: FontFamily.ID?
+    /// The native table has already verified membership against this projection.
+    @ObservationIgnored private var validatedRows: [FontFamily.ID]?
     /// Set by the inspector's Browse Glyphs: the font list opens Quick Look
     /// on the selection, growing out of the button.
     var quickLookRequest: QuickLookRequest?
@@ -163,9 +166,8 @@ final class LibraryViewState {
         return appliedCoverage.matches
     }
 
-    /// The first turn only paints the sidebar/loading cover. Even cached
-    /// results are installed on the next frame so native list creation cannot
-    /// delay that feedback. No artificial minimum loading duration is imposed.
+    /// Let the sidebar/loading cover update before building the table, without
+    /// delaying a ready result by a fixed frame on every navigation.
     /// `install` receives the output about to be shown, with the closure that
     /// shows it.
     func prepare(
@@ -178,7 +180,7 @@ final class LibraryViewState {
         let sequence = preparationSequence
         guard presentedRequest != request else { return }
         do {
-            try await Task.sleep(for: .milliseconds(16))
+            await Task.yield()
             try Task.checkCancellation()
             guard sequence == preparationSequence else { return }
             if let cached = preparedResults.value(forKey: request) {
@@ -301,6 +303,7 @@ final class LibraryViewState {
 
     /// Keep the inspector in sync with the rows currently shown in the list.
     func reconcileVisibleSelection(with ids: [FontFamily.ID]) {
+        guard validatedRows != ids else { return }
         let retained = selection.intersection(ids)
         if retained != selection {
             selection = retained.isEmpty ? ids.first.map { [$0] } ?? [] : retained
@@ -554,11 +557,9 @@ final class LibraryViewState {
         guard rowIDs.indices.contains(row), selectedRows.contains(row),
               selectedRows.count == selection.count,
               selectedRows.allSatisfy({ rowIDs.indices.contains($0) && selection.contains(rowIDs[$0]) }) else { return }
-        focusedSelectionID = rowIDs[row]
+        validatedRows = rowIDs
+        if focusedSelectionID != rowIDs[row] { focusedSelectionID = rowIDs[row] }
     }
-
-
-
 }
 
 /// One font in the comparison panel. A family row can have its style

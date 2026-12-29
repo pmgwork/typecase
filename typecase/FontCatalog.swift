@@ -71,10 +71,12 @@ final class FontCatalog {
     @ObservationIgnored private var installedRecords: [FaceRecord] = []
     @ObservationIgnored private var folderRecords: [FaceRecord] = []
     @ObservationIgnored private var installedSeeds: [InstalledFaceSeed] = []
+    @ObservationIgnored private var installedRegistry: InstalledFontRegistry?
     @ObservationIgnored private var scannedRoots: [URL] = []
     /// The provider manifest names the cached records were classified with.
     @ObservationIgnored private var manifestNames: [String: Set<String>]?
     private let snapshotStore = FontScanSnapshotStore()
+    @ObservationIgnored private var preloadedSnapshot: Task<FontScanSnapshot?, Never>?
     @ObservationIgnored private var snapshotSequence = 0
     /// Whether the snapshot on disk matches the current scan results.
     @ObservationIgnored private var snapshotIsCurrent = false
@@ -100,12 +102,15 @@ final class FontCatalog {
     @ObservationIgnored private var userRegistrationRevision = 0
     @ObservationIgnored private var hasLoadedOnce = false
     @ObservationIgnored private var hasStarted = false
+    @ObservationIgnored private var restoringSnapshot = false
     @ObservationIgnored private var backstopTimer: Timer?
     private static let smartFiltersKey = "smartFilters"
     private static let folderBookmarksKey = "fontFolderBookmarks"
     private static let quickCollectionKey = "quickCollection"
 
-    init(defaults: UserDefaults = .standard, registrationBackend: FontRegistrationBackend = .coreText) {
+    init(defaults: UserDefaults = .standard, registrationBackend: FontRegistrationBackend = .coreText,
+         preloadSnapshot: Bool = false) {
+        if preloadSnapshot { preloadedSnapshot = Self.readSnapshot() }
         self.defaults = defaults
         registrar = FontRegistrar(backend: registrationBackend)
         activations = FontActivations(defaults: defaults)
@@ -123,11 +128,21 @@ final class FontCatalog {
         folderMonitor.onChanges = { [weak self] paths in self?.refresh(changedPaths: paths) }
     }
 
+    /// Decode while SwiftUI creates the window. Folder grants, activation
+    /// reconciliation and publication still wait for the library to appear.
+    private static func readSnapshot() -> Task<FontScanSnapshot?, Never> {
+        Task.detached(priority: .userInitiated) { FontScanSnapshot.load() }
+    }
+
     /// Restores bookmarks and starts the first scan and folder monitoring.
     /// Safe to call once per app launch; later calls are ignored.
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
+        restoringSnapshot = true
+        isLoading = true
+        let savedLibrary = preloadedSnapshot ?? Self.readSnapshot()
+        preloadedSnapshot = nil
         restoreFolders()
         folderMonitor.update(roots: folders)
         startBackstopTimer()
@@ -146,16 +161,14 @@ final class FontCatalog {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in self?.refresh() }
         })
-        isLoading = true
         // Show the last launch's library first; the scan then checks it against
         // the fonts on disk and reparses only what changed.
         Task { [weak self] in
-            let snapshot = await Task.detached(priority: .userInitiated) {
-                FontScanSnapshot.load()
-            }.value
+            let snapshot = await savedLibrary.value
             guard let self else { return }
             if let snapshot { await self.adopt(snapshot) }
             await self.removeLeftoverTemporaryActivations()
+            self.restoringSnapshot = false
             self.refresh()
         }
     }
@@ -1114,6 +1127,7 @@ final class FontCatalog {
         localizedNameCache = snapshot.localizedNameCache
         fileCache = snapshot.files
         installedSeeds = snapshot.installedSeeds
+        installedRegistry = snapshot.installedRegistry
         installedRecords = snapshot.installedRecords
         scannedRoots = snapshot.roots
         manifestNames = snapshot.manifestNames
@@ -1124,17 +1138,17 @@ final class FontCatalog {
 
         reconcileActivations(with: snapshot.files)
         let activations = self.activations
-        let grouped = await Task.detached(priority: .userInitiated) {
-            Self.group(
-                installedRecords: snapshot.installedRecords,
-                folderRecords: snapshot.folderRecords,
-                enabledFiles: activations.enabledFiles(in: snapshot.installedRecords)
+        let registrationRevision = userRegistrationRevision
+        let library = await Task.detached(priority: .userInitiated) {
+            Self.prepareLibrary(
+                installed: snapshot.installedRecords, local: snapshot.folderRecords,
+                files: snapshot.files, roots: snapshot.roots, activations: activations
             )
         }.value
-        guard !hasLoadedOnce, refreshTask == nil else { return }
+        guard !hasLoadedOnce, refreshTask == nil, snapshot.roots == folders,
+              registrationRevision == userRegistrationRevision else { return }
         folderRecords = snapshot.folderRecords
-        families = grouped
-        rebuildIndexes()
+        publish(library)
         folderTrees = snapshot.folderTrees
         hasLoadedOnce = true
         dataRevision += 1
@@ -1153,7 +1167,8 @@ final class FontCatalog {
             folderRecords: folderRecords,
             files: fileCache,
             localizedNameCache: localizedNameCache,
-            folderTrees: folderTrees
+            folderTrees: folderTrees,
+            installedRegistry: installedRegistry
         )
         let store = snapshotStore
         Task.detached(priority: .utility) {
@@ -1164,6 +1179,10 @@ final class FontCatalog {
     /// Requests a rescan. Requests that arrive while a scan is running are coalesced
     /// into a single follow-up scan.
     func refresh(changedPaths: Set<URL>? = nil) {
+        // Activation and folder events can arrive before the snapshot is ready.
+        // The full scan at the end of start() covers them. Racing it would
+        // make adopt() discard the cached library and scan everything twice.
+        guard !restoringSnapshot else { return }
         if refreshTask != nil {
             if !refreshQueued { queuedPaths = changedPaths }
             else if let paths = changedPaths { queuedPaths = queuedPaths.map { $0.union(paths) } }
@@ -1190,9 +1209,28 @@ final class FontCatalog {
         let roots = folders
         let initialRegistrationRevision = userRegistrationRevision
         let wasUpdatingActivation = isUpdatingActivation
+        let previousRegistry = installedRegistry
         // File events cannot change unrelated installed families. Full scans
         // (launch, activation, wake, manual refresh, recovery) reconcile that set.
-        let seeds = changedPaths == nil ? await installedFaceSeeds() : installedSeeds
+        let seeds: [InstalledFaceSeed]
+        var initial: FontScanEngine.InitialScan?
+        if changedPaths == nil && installedSeeds.isEmpty && !hasLoadedOnce {
+            // On the first launch, start parsing each batch while AppKit
+            // lists the remaining families. The final order still follows
+            // the complete, sorted AppKit list, independent of worker order.
+            let manifests = await engine.providerManifestNames()
+            var jobs: [Task<FontScanEngine.InstalledBatch, Never>] = []
+            seeds = await installedFaceSeeds { batch in
+                jobs.append(Task.detached(priority: .userInitiated) {
+                    FontScanEngine.parseInstalled(batch[...], manifestNames: manifests)
+                })
+            }
+            var prepared = FontScanEngine.InitialScan(manifestNames: manifests)
+            for job in jobs { prepared.batches.append(await job.value) }
+            initial = prepared
+        } else {
+            seeds = changedPaths == nil ? await installedFaceSeeds() : installedSeeds
+        }
         let output = await engine.scan(FontScanInput(
             roots: roots,
             installedSeeds: seeds,
@@ -1202,8 +1240,11 @@ final class FontCatalog {
             previousRoots: scannedRoots,
             previousManifestNames: manifestNames,
             localizedNameCache: localizedNameCache,
-            changedPaths: changedPaths
-        ))
+            changedPaths: changedPaths,
+            changedInstalledFiles: installedRegistry?.changedFiles(since: previousRegistry) ?? [],
+            previousFolderRecords: hasLoadedOnce ? folderRecords : nil,
+            previousFolderTrees: hasLoadedOnce ? folderTrees : nil
+        ), initial: initial)
 
         if changedPaths == nil && !wasUpdatingActivation && !isUpdatingActivation
             && initialRegistrationRevision == userRegistrationRevision {
@@ -1218,35 +1259,13 @@ final class FontCatalog {
         let activations = self.activations
         let oldInstalled = installedRecords
         let oldFolder = folderRecords
-        let previousFamilies = families
-        let canReuseFamilies = hasLoadedOnce
-        let grouped: [FontFamily]? = output.hasChanges || !hasLoadedOnce
+        let previousFamilies = hasLoadedOnce ? families : nil
+        let library: PreparedLibrary? = output.hasChanges || !hasLoadedOnce
             ? await Task.detached(priority: .userInitiated) {
-                let old = Set(oldInstalled + oldFolder)
-                let new = Set(output.installedRecords + output.folderRecords)
-                let diff = old.symmetricDifference(new)
-                let changedPSNames = Set(diff.map(\.face.postScriptName))
-                var affected = Set(diff.map { Self.familyID(for: $0.family) })
-                for record in oldInstalled + oldFolder where changedPSNames.contains(record.face.postScriptName) {
-                    affected.insert(Self.familyID(for: record.family))
-                }
-                for record in output.installedRecords + output.folderRecords
-                where changedPSNames.contains(record.face.postScriptName) {
-                    affected.insert(Self.familyID(for: record.family))
-                }
-                let enabled = activations.enabledFiles(in: output.installedRecords)
-                if canReuseFamilies {
-                    let rebuilt = Self.group(
-                        installedRecords: output.installedRecords.filter { affected.contains(Self.familyID(for: $0.family)) },
-                        folderRecords: output.folderRecords.filter { affected.contains(Self.familyID(for: $0.family)) },
-                        enabledFiles: enabled
-                    )
-                    return (previousFamilies.filter { !affected.contains($0.id) } + rebuilt)
-                        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-                }
-                return Self.group(
-                    installedRecords: output.installedRecords, folderRecords: output.folderRecords,
-                    enabledFiles: enabled
+                Self.prepareLibrary(
+                    installed: output.installedRecords, local: output.folderRecords,
+                    files: output.files, roots: roots, activations: activations,
+                    previous: previousFamilies, oldInstalled: oldInstalled, oldLocal: oldFolder
                 )
             }.value : nil
 
@@ -1275,10 +1294,8 @@ final class FontCatalog {
 
         if output.hasChanges || !hasLoadedOnce {
             installedRecords = output.installedRecords
-            if registrationRevision == userRegistrationRevision,
-               let grouped {
-                families = grouped
-                rebuildIndexes()
+            if registrationRevision == userRegistrationRevision, roots == folders, let library {
+                publish(library)
                 FontResolver.shared.invalidate()
             } else {
                 regroup()
@@ -1650,16 +1667,6 @@ final class FontCatalog {
         }.value
     }
 
-    /// The preview face's variable axes, or nil for a static font.
-    func variableInfo(for family: FontFamily, size: CGFloat) async -> VariableFontInfo? {
-        guard let face = family.previewFace else { return nil }
-        return await Task.detached(priority: .userInitiated) {
-            FontResolver.backgroundVariableInfo(
-                postScriptName: face.postScriptName, fileURL: face.fileURL, size: size
-            )
-        }.value
-    }
-
     /// A face's variable axes and its own coordinates, or nil for a static
     /// face. Cached per face, so expanding a list row again reads nothing.
     func variableInfo(for face: FontFace) async -> VariableFontInfo? {
@@ -1679,16 +1686,24 @@ final class FontCatalog {
     /// report their coordinate for this size.
     nonisolated static let variableInfoSize: CGFloat = 40
 
+    /// A selection can paint its previously loaded details in the first pass
+    /// instead of removing and reinserting the text fields on every click.
+    func cachedMetadata(forPostScriptName name: String?, fileURL: URL?) -> FontNameTable.Metadata? {
+        guard let fileURL else { return nil }
+        return metadataCache.value(forKey: fileURL.standardizedFileURL)?[(name ?? "").lowercased()]
+    }
+
     /// A face's descriptive metadata, read from its font file off the main
     /// thread and cached per file. Returns nil when the file cannot be read.
     func fontMetadata(forPostScriptName name: String?, fileURL: URL?) async -> FontNameTable.Metadata? {
-        guard let fileURL else { return nil }
+        guard let fileURL = fileURL?.standardizedFileURL else { return nil }
         let key = (name ?? "").lowercased()
         if let cached = metadataCache.value(forKey: fileURL)?[key] { return cached }
-        let metadata = await Task.detached(priority: .userInitiated) {
+        let revision = familiesRevision
+        let metadata = await Task.detached(priority: Task.currentPriority) {
             FontNameTable.metadata(forPostScriptName: name, inFontAt: fileURL)
         }.value
-        guard let metadata else { return nil }
+        guard let metadata, revision == familiesRevision else { return nil }
         var entries = metadataCache.value(forKey: fileURL) ?? [:]
         entries[key] = metadata
         metadataCache.insert(entries, forKey: fileURL, cost: entries.count)
@@ -1700,13 +1715,57 @@ final class FontCatalog {
     /// Rebuilds the full family list from cached records after a scan when the
     /// activation state changed during background grouping.
     private func regroup() {
-        families = Self.group(
-            installedRecords: installedRecords,
-            folderRecords: folderRecords,
-            enabledFiles: activations.enabledFiles(in: installedRecords)
-        )
-        rebuildIndexes()
+        publish(Self.prepareLibrary(installed: installedRecords, local: folderRecords,
+                                    files: fileCache, roots: folders, activations: activations))
         FontResolver.shared.invalidate()
+    }
+
+    /// Build both the rows and their lookup tables from the same snapshot.
+    /// In particular, resolving font file paths must not block the main actor.
+    nonisolated private struct PreparedLibrary: Sendable {
+        let families: [FontFamily]
+        let byID: [FontFamily.ID: FontFamily]
+        let scopes: [FontFamily.ID: Set<SystemFontScope>]
+        let ancestors: [FontFamily.ID: Set<URL>]
+        let sources: [FontSource: Int]
+        let scopeTotals: [SystemFontScope: Int]
+        let folderTotals: [URL: Int]
+        let duplicates: [FontFamily.ID: [FontDuplicate]]
+        let managedFiles: [URL: FontActivationState]
+        let folderFiles: [URL: [FontActivationState]]
+    }
+
+    nonisolated private static func prepareLibrary(
+        installed: [FaceRecord], local: [FaceRecord], files: [URL: CachedFontFile],
+        roots: [URL], activations: FontActivations,
+        previous: [FontFamily]? = nil, oldInstalled: [FaceRecord] = [], oldLocal: [FaceRecord] = []
+    ) -> PreparedLibrary {
+        let enabled = local.isEmpty ? [] : activations.enabledFiles(in: installed)
+        let families: [FontFamily]
+        if let previous {
+            let old = oldInstalled + oldLocal
+            let new = installed + local
+            let diff = Set(old).symmetricDifference(new)
+            let changedNames = Set(diff.map(\.face.postScriptName))
+            var affected: Set<FontFamily.ID> = []
+            for record in old where changedNames.contains(record.face.postScriptName) {
+                affected.insert(familyID(for: record.family))
+            }
+            for record in new where changedNames.contains(record.face.postScriptName) {
+                affected.insert(familyID(for: record.family))
+            }
+            let rebuilt = group(
+                installedRecords: installed.filter { affected.contains(familyID(for: $0.family)) },
+                folderRecords: local.filter { affected.contains(familyID(for: $0.family)) },
+                enabledFiles: enabled
+            )
+            families = (previous.filter { !affected.contains($0.id) } + rebuilt)
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        } else {
+            families = group(installedRecords: installed, folderRecords: local, enabledFiles: enabled)
+        }
+        return buildIndexes(families: families, installedRecords: installed, folderRecords: local,
+                            fileCache: files, folders: roots, enabled: enabled, temporaryFiles: activations.temporary)
     }
 
     nonisolated private static func group(
@@ -1758,16 +1817,19 @@ final class FontCatalog {
         name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     }
 
-    private func rebuildIndexes() {
+    nonisolated private static func buildIndexes(
+        families: [FontFamily], installedRecords: [FaceRecord], folderRecords: [FaceRecord],
+        fileCache: [URL: CachedFontFile], folders: [URL], enabled: Set<URL>, temporaryFiles: [URL: Set<String>]
+    ) -> PreparedLibrary {
         let roots = folders.map(\.standardizedFileURL)
-        let home = SystemFontScope.homeDirectory
-        let allUsers = URL(fileURLWithPath: "/Library", isDirectory: true)
+        let home = SystemFontScope.homeDirectory.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        let allUsers = URL(fileURLWithPath: "/Library", isDirectory: true).resolvingSymlinksInPath().pathComponents
+        var scopesByFile: [URL: Set<SystemFontScope>] = [:]
 
         var byID: [FontFamily.ID: FontFamily] = [:]
         byID.reserveCapacity(families.count)
         var scopes: [FontFamily.ID: Set<SystemFontScope>] = [:]
         var ancestors: [FontFamily.ID: Set<URL>] = [:]
-        var systemCount = 0
         var sources: [FontSource: Int] = [:]
         var scopeTotals: [SystemFontScope: Int] = [:]
         var folderTotals: [URL: Int] = [:]
@@ -1786,10 +1848,20 @@ final class FontCatalog {
             }
             sources[family.source, default: 0] += 1
             if family.source == .system {
-                systemCount += 1
                 var familyScopes: Set<SystemFontScope> = []
                 for face in family.faces {
-                    familyScopes.formUnion(Self.systemScopes(for: face, home: home, allUsers: allUsers))
+                    guard let url = face.fileURL else { familyScopes.insert(.system); continue }
+                    if let known = scopesByFile[url] {
+                        familyScopes.formUnion(known)
+                        continue
+                    }
+                    let path = url.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+                    var fileScopes: Set<SystemFontScope> = []
+                    if path.starts(with: home) { fileScopes.insert(.user) }
+                    if path.starts(with: allUsers) { fileScopes.insert(.allUsers) }
+                    if fileScopes.isEmpty { fileScopes.insert(.system) }
+                    scopesByFile[url] = fileScopes
+                    familyScopes.formUnion(fileScopes)
                 }
                 scopes[family.id] = familyScopes
                 for scope in familyScopes { scopeTotals[scope, default: 0] += 1 }
@@ -1810,26 +1882,35 @@ final class FontCatalog {
         for folders in ancestors.values {
             for folder in folders { folderTotals[folder, default: 0] += 1 }
         }
-        let enabled = activations.enabledFiles(in: installedRecords)
-        managedFiles = namesByFile.reduce(into: [:]) { result, entry in
+        let managedFiles = namesByFile.reduce(into: [URL: FontActivationState]()) { result, entry in
             let url = entry.key
             result[url] = FontActivationState(
                 url: url, names: fileCache[url]?.descriptorNames ?? entry.value,
                 enabled: enabled.contains(url), temporary: temporaryFiles[url] != nil
             )
         }
-        folderActivationFiles = Self.folderActivationIndex(Array(managedFiles.values), roots: roots)
+        return PreparedLibrary(
+            families: families, byID: byID, scopes: scopes, ancestors: ancestors, sources: sources,
+            scopeTotals: scopeTotals, folderTotals: folderTotals, duplicates: duplicates,
+            managedFiles: managedFiles, folderFiles: folderActivationIndex(Array(managedFiles.values), roots: roots)
+        )
+    }
 
-        familyByID = byID
-        familyIDs = Set(byID.keys)
+    private func publish(_ library: PreparedLibrary) {
+        families = library.families
+        familyByID = library.byID
+        familyIDs = Set(library.byID.keys)
+        familySystemScopes = library.scopes
+        familyFolderAncestors = library.ancestors
+        systemFontCount = library.sources[.system, default: 0]
+        sourceCounts = library.sources
+        scopeCounts = library.scopeTotals
+        folderCounts = library.folderTotals
+        duplicatesByFamily = library.duplicates
+        managedFiles = library.managedFiles
+        folderActivationFiles = library.folderFiles
+        // Favorites and tags can be edited while the worker is running.
         favoriteCount = favorites.intersection(familyIDs).count
-        familySystemScopes = scopes
-        familyFolderAncestors = ancestors
-        systemFontCount = systemCount
-        sourceCounts = sources
-        scopeCounts = scopeTotals
-        folderCounts = folderTotals
-        duplicatesByFamily = duplicates
         rebuildTagCounts()
     }
 
@@ -1853,7 +1934,7 @@ final class FontCatalog {
     /// same file in both lists and is not a duplicate of itself. Two installed
     /// files with one name are invisible here, because the installed font list
     /// reports each name once.
-    private static func duplicateCopies(
+    nonisolated private static func duplicateCopies(
         installedRecords: [FaceRecord],
         folderRecords: [FaceRecord]
     ) -> [String: [FontFileCopy]] {
@@ -1880,17 +1961,6 @@ final class FontCatalog {
                     return $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending
                 }
         }
-    }
-
-    private static func systemScopes(for face: FontFace, home: URL, allUsers: URL) -> Set<SystemFontScope> {
-        guard let url = face.fileURL else { return [.system] }
-        let belongsToUser = url.isContained(in: home)
-        let belongsToAllUsers = url.isContained(in: allUsers)
-        var result: Set<SystemFontScope> = []
-        if belongsToUser { result.insert(.user) }
-        if belongsToAllUsers { result.insert(.allUsers) }
-        if !belongsToUser && !belongsToAllUsers { result.insert(.system) }
-        return result
     }
 
     /// Every directory between a font file and the outermost added folder that
@@ -1927,19 +1997,31 @@ final class FontCatalog {
 
     // MARK: - Installed fonts
 
-    /// Enumerates installed faces with AppKit. The heavy metadata extraction
-    /// happens later on the scan engine.
+    /// Enumerates installed faces with AppKit, optionally handing complete
+    /// batches to the scan engine while the rest of the list is collected.
     ///
     /// `NSFontManager` is main-actor only and listing every family's members
     /// takes a few hundred milliseconds, so the work yields to the run loop
     /// every few milliseconds instead of freezing the window. The family names
     /// come from Core Text, which lists the same families off the main actor.
-    private func installedFaceSeeds() async -> [InstalledFaceSeed] {
+    private func installedFaceSeeds(
+        onBatch: (([InstalledFaceSeed]) -> Void)? = nil
+    ) async -> [InstalledFaceSeed] {
+        let previous = installedRegistry
+        let verification = Task.detached(priority: .userInitiated) {
+            let current = InstalledFontRegistry.current()
+            return (current: current, unchanged: current != nil && current == previous)
+        }
+        if previous != nil, !installedSeeds.isEmpty, await verification.value.unchanged {
+            return installedSeeds
+        }
+
         let familyNames = await Task.detached(priority: .userInitiated) {
             CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
         }.value
         var seeds: [InstalledFaceSeed] = []
         let manager = NSFontManager.shared
+        var batchStart = 0
         var sliceStart = CFAbsoluteTimeGetCurrent()
         for family in familyNames {
             if CFAbsoluteTimeGetCurrent() - sliceStart > Self.seedSliceDuration {
@@ -1959,13 +2041,21 @@ final class FontCatalog {
                     weight: weight
                 ))
             }
+            if let onBatch, seeds.count - batchStart >= FontScanEngine.installedChunkSize {
+                onBatch(Array(seeds[batchStart...]))
+                batchStart = seeds.count
+            }
         }
+        if let onBatch, batchStart < seeds.count { onBatch(Array(seeds[batchStart...])) }
+        let registry = await verification.value.current
+        if registry != nil || previous != nil { snapshotIsCurrent = false }
+        installedRegistry = registry
         return seeds.sorted { $0.postScriptName < $1.postScriptName }
     }
 
     /// How long the installed-font listing may hold the main actor at a time:
-    /// half a frame, so scrolling and typing stay smooth while it runs.
-    private static let seedSliceDuration: CFAbsoluteTime = 0.008
+    /// leave time for drawing even on high refresh rate displays.
+    private static let seedSliceDuration: CFAbsoluteTime = 0.003
 
     nonisolated private static func group(_ records: [FaceRecord]) -> [FontFamily] {
         Dictionary(grouping: records, by: {

@@ -94,16 +94,40 @@ struct PerformanceTests {
             InstalledFaceSeed(family: "Helvetica", postScriptName: "Helvetica", styleName: "Regular", weight: 5),
             InstalledFaceSeed(family: "Arial", postScriptName: "ArialMT", styleName: "Regular", weight: 5),
         ]
-        let first = await engine.scan(FontScanInput(
+        let initialInput = FontScanInput(
             roots: [root], installedSeeds: seeds, previousInstalledSeeds: [],
             previousInstalledRecords: [], previousFiles: [:], previousRoots: [],
             previousManifestNames: nil, localizedNameCache: [:]
-        ))
+        )
+        let first = await engine.scan(initialInput)
         precondition(first.files.count == 1 && !first.folderRecords.isEmpty && first.installedRecords.count == 2)
+        let batches = seeds.reversed().map { FontScanEngine.parseInstalled([$0][...], manifestNames: first.manifestNames) }
+        let pipelined = await engine.scan(initialInput, initial: .init(manifestNames: first.manifestNames, batches: batches))
+        precondition(pipelined.installedRecords == first.installedRecords,
+                     "Finishing the first scan in a different order must not drop, reorder, or mislabel faces")
+        precondition(FontLanguage.detected(in: ["en", "zh", "zh-HANT-HK", "jA-jp", "ko"]) ==
+                     [.traditionalChinese, .japanese, .korean], "Bare zh must not misclassify traditional Chinese fonts")
+        precondition(FontLanguage.detected(in: ["zh", "en"]) == [.simplifiedChinese])
         let preview = FontResolver.shared.nsFont(postScriptName: "ArialMT", fileURL: firstURL, size: 24)
         let previewFile = CTFontCopyAttribute(preview as CTFont, kCTFontURLAttribute) as? URL
         precondition(previewFile?.standardizedFileURL == firstURL.standardizedFileURL,
                      "The selected file must win over a system registration with the same PostScript name")
+        let face = first.folderRecords.first { $0.face.postScriptName == "ArialMT" }!.face
+        let viewport = CachedSpecimenLine.Viewport(width: 90, height: 36, red: 1, green: 0, blue: 0, alpha: 1, scale: 2)
+        let text = "Specimen with a namesake"
+        await CachedSpecimenLine.prefetch(text: text, face: face, size: 24, viewport: viewport)
+        let line = CachedSpecimenLine.resolve(text: text, name: face.postScriptName,
+                                             fileURL: face.fileURL, size: 24, variations: nil)
+        let run = (CTLineGetGlyphRuns(line.line) as! [CTRun])[0]
+        let attributes = CTRunGetAttributes(run) as NSDictionary
+        let runFile = CTFontCopyAttribute(attributes[kCTFontAttributeName] as! CTFont, kCTFontURLAttribute) as? URL
+        precondition(runFile?.standardizedFileURL == firstURL.standardizedFileURL,
+                     "A prefetched specimen must still show the local copy")
+        let narrow = line.image(fitting: 90, height: 36, red: 1, green: 0, blue: 0, alpha: 1, scale: 2)!
+        let wide = line.image(fitting: 600, height: 36, red: 1, green: 0, blue: 0, alpha: 1, scale: 2)!
+        precondition(wide.width > narrow.width && narrow !== line.image(
+            fitting: 90, height: 36, red: 0, green: 0, blue: 1, alpha: 1, scale: 2
+        ), "Resize and recolor must not reuse a stale prefetched bitmap")
         // Sentinels distinguish reuse from a reparse that returns equal data.
         // No system font is registered or changed.
         func marked(_ record: FaceRecord, _ marker: String) -> FaceRecord {
@@ -116,10 +140,22 @@ struct PerformanceTests {
             FontScanInput(roots: [root], installedSeeds: seeds, previousInstalledSeeds: seeds,
                           previousInstalledRecords: previousRecords, previousFiles: previous.files,
                           previousRoots: [root], previousManifestNames: previous.manifestNames,
-                          localizedNameCache: previous.localizedNameCache, changedPaths: paths)
+                          localizedNameCache: previous.localizedNameCache, changedPaths: paths,
+                          previousFolderRecords: previous.folderRecords, previousFolderTrees: previous.folderTrees)
         }
         let unchanged = await engine.scan(input(first, paths: nil))
-        precondition(!unchanged.hasChanges && unchanged.changedFiles.isEmpty)
+        precondition(!unchanged.hasChanges && unchanged.changedFiles.isEmpty
+                     && unchanged.folderRecords == first.folderRecords && unchanged.folderTrees == first.folderTrees)
+        // Same PostScript names, but a replacement outside the watched folder.
+        let installedURL = first.installedRecords[1].face.fileURL!.standardizedFileURL
+        let before = InstalledFontRegistry(names: ["ArialMT"], fileChanges: [installedURL.path: 1], languages: ["en"])
+        let after = InstalledFontRegistry(names: ["ArialMT"], fileChanges: [installedURL.path: 2], languages: ["en"])
+        var replacement = input(first, paths: nil)
+        replacement.changedInstalledFiles = after.changedFiles(since: before)
+        let replaced = await engine.scan(replacement)
+        precondition(replaced.hasChanges && replaced.invalidatedFiles == [installedURL]
+                     && replaced.installedRecords == [previousRecords[0], first.installedRecords[1]],
+                     "Replacing a registered file must refresh just its faces even if the names still match")
         try fm.copyItem(at: source, to: secondURL)
         let added = await engine.scan(input(first, paths: [secondURL]))
         precondition(added.files.count == 2 && added.changedFiles == [secondURL])

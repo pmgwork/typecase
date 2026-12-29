@@ -1,4 +1,44 @@
+import CoreText
+import Darwin
 import Foundation
+
+/// Core Text can list more names than AppKit exposes as family members.
+/// Compare the complete registry against itself and use the saved AppKit
+/// members only when both the names and the files are unchanged.
+nonisolated struct InstalledFontRegistry: Codable, Equatable, Sendable {
+    let names: Set<String>
+    let fileChanges: [String: TimeInterval]
+    let languages: [String]
+
+    /// A font can keep all its AppKit names after the file is replaced.
+    /// Count both paths of a move and include newly registered namesakes.
+    func changedFiles(since previous: Self?) -> Set<URL> {
+        guard let previous, fileChanges != previous.fileChanges else { return [] }
+        var paths = Set(previous.fileChanges.keys)
+        paths.formUnion(fileChanges.keys)
+        return Set(paths.compactMap { path in
+            guard previous.fileChanges[path] != fileChanges[path] else { return nil }
+            return URL(fileURLWithPath: path, isDirectory: false).standardizedFileURL
+        })
+    }
+
+    static func current() -> Self? {
+        guard let names = CTFontManagerCopyAvailablePostScriptNames() as? [String], !names.isEmpty,
+              let urls = CTFontManagerCopyAvailableFontURLs() as? [URL], !urls.isEmpty else { return nil }
+        var changes: [String: TimeInterval] = [:]
+        changes.reserveCapacity(urls.count)
+        for url in urls {
+            let path = url.path
+            guard changes[path] == nil else { continue }
+            // ctime also advances for replacements that preserve a file's mtime.
+            var info = stat()
+            guard url.isFileURL, stat(path, &info) == 0 else { return nil }
+            let stamp = info.st_ctimespec
+            changes[path] = Double(stamp.tv_sec) + Double(stamp.tv_nsec) / 1_000_000_000
+        }
+        return Self(names: Set(names), fileChanges: changes, languages: Locale.preferredLanguages)
+    }
+}
 
 /// The results of the last scan, kept on disk so a launch with no font changes
 /// shows the library without reparsing every installed face and font file.
@@ -21,6 +61,8 @@ nonisolated struct FontScanSnapshot: Codable, Sendable {
     let files: [URL: CachedFontFile]
     let localizedNameCache: [URL: [String: FontNameTable.LocalizedFamily]]
     let folderTrees: [FontFolderNode]
+    // Older snapshots still display immediately, then populate this on verification.
+    var installedRegistry: InstalledFontRegistry? = nil
 
     private static var appBuild: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""

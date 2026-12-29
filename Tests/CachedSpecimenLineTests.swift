@@ -89,6 +89,12 @@ private struct SpecimenProbe: View {
                      "Widening must restore the full specimen")
         precondition(original.fitting(0) == nil)
         precondition(resolve(48) !== original && resolve(48).width > original.width)
+        func bitmap(_ layout: CachedSpecimenLine) -> CGImage {
+            layout.image(fitting: 800, height: 48, red: 0, green: 0, blue: 0, alpha: 1, scale: 2)!
+        }
+        let image = bitmap(original)
+        precondition(bitmap(original) === image && bitmap(resolve(48)) !== image,
+                     "Shared bitmaps must be reused only for the same specimen")
         FontResolver.shared.invalidate()
         precondition(resolve() !== original, "Font activation/file changes must invalidate shaped text")
 

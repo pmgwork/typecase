@@ -58,6 +58,55 @@ nonisolated struct FontLibraryRows {
     }
 }
 
+/// Snapshot these values before entering AppKit so a selection change
+/// doesn't read observable settings or expansion state once per row.
+struct LibraryRowMetrics: Equatable {
+    let previewSize: CGFloat
+    var expanded: Set<FontFamily.ID> = []
+    var styles: Set<FontFamily.ID> = []
+
+    func height(for row: FontLibraryRow) -> CGFloat? {
+        FontLibraryRowLayout.height(for: row, previewSize: previewSize, expanded: expanded, styles: styles)
+    }
+}
+
+struct LibraryTableLayout {
+    private var metrics: LibraryRowMetrics?
+    private var indexByID: [FontFamily.ID: Int] = [:]
+    private(set) var heights: [CGFloat?] = []
+
+    mutating func update(ids: [FontFamily.ID], rowsChanged: Bool, metrics: LibraryRowMetrics,
+                         fixedHeight: (Int) -> CGFloat?) -> IndexSet {
+        if rowsChanged || self.metrics == nil {
+            indexByID.removeAll(keepingCapacity: true)
+            indexByID.reserveCapacity(ids.count)
+            for (index, id) in ids.enumerated() { indexByID[id] = index }
+            heights = ids.indices.map(fixedHeight)
+            self.metrics = metrics
+            return []
+        }
+        guard self.metrics != metrics else { return [] }
+        self.metrics = metrics
+        var changed = IndexSet()
+        for index in ids.indices {
+            let height = fixedHeight(index)
+            if heights[index] != height {
+                heights[index] = height
+                changed.insert(index)
+            }
+        }
+        return changed
+    }
+
+    func indexes(for selection: Set<FontFamily.ID>) -> IndexSet {
+        var indexes = IndexSet()
+        for id in selection {
+            if let index = indexByID[id] { indexes.insert(index) }
+        }
+        return indexes
+    }
+}
+
 /// A concrete view boundary keeps ForEach's element count fixed at one.
 /// These builders run when SwiftUI needs a visible row, rather than while
 /// List is discovering identities for the entire library.

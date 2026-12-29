@@ -11,6 +11,7 @@ import SwiftUI
     let rows: FontLibraryRows
     let counter: RowCounter
     let state: LibraryViewState
+    let metrics: LibraryRowMetrics
 
     func family(_ family: FontFamily) -> some View {
         counter.families += 1
@@ -28,7 +29,7 @@ import SwiftUI
             selection: Binding(get: { state.selection }, set: { state.selection = $0 }),
             viewState: state, rowMotion: counter, topInset: 0, bottomInset: 0,
             appearance: nil, hidesSelectionHighlight: false, isEmphasized: true, footerNote: nil,
-            fixedHeight: { _ in 48 },
+            metrics: metrics, fixedHeight: { metrics.height(for: rows.entries[$0]) },
             topRowInset: { _ in 0 }, bottomRowInset: { _ in 0 }, showsBottomSeparator: { _ in true },
             makeRowView: { index in
                 FontLibraryRowContent(row: rows.entries[index], familyContent: family, styleContent: style)
@@ -79,12 +80,41 @@ import SwiftUI
         precondition(same.entries.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress!) } == storage,
                      "Selection changes must reuse row identities")
 
+        var layout = LibraryTableLayout()
+        let metrics = LibraryRowMetrics(previewSize: 32)
+        _ = layout.update(ids: collapsed.ids, rowsChanged: true, metrics: metrics) {
+            metrics.height(for: collapsed.entries[$0])
+        }
+        let unchanged = layout.update(ids: same.ids, rowsChanged: false, metrics: metrics) { _ in
+            preconditionFailure("Selecting a row must not measure the entire library")
+        }
+        precondition(unchanged.isEmpty && layout.indexes(for: state.selection) == IndexSet(integer: 10))
+        let pending = LibraryRowMetrics(previewSize: 32, expanded: [families[0].id])
+        let changed = layout.update(ids: same.ids, rowsChanged: false, metrics: pending) {
+            pending.height(for: same.entries[$0])
+        }
+        precondition(changed == IndexSet(integer: 0) && layout.heights[0] == nil,
+                     "Expanding axes changes height even when IDs stay the same")
+
         let expanded = state.rows(for: output, expanded: [families[0].id, families[1].id], styles: [families[0].id])
         precondition(expanded.entries.count == 10_002, "Only expanded style-list families add rows")
         precondition(Array(expanded.ids.prefix(4)) == [families[0].id,
             StyleSelectionID.make(familyID: families[0].id, face: faces[0]),
             StyleSelectionID.make(familyID: families[0].id, face: faces[1]), families[1].id])
         precondition(Set(expanded.ids).count == expanded.ids.count, "Styles retain unique selectable identities")
+        let showingStyles = LibraryRowMetrics(previewSize: 32, expanded: [families[0].id, families[1].id],
+                                              styles: [families[0].id])
+        _ = layout.update(ids: expanded.ids, rowsChanged: true, metrics: showingStyles) {
+            showingStyles.height(for: expanded.entries[$0])
+        }
+        precondition(layout.indexes(for: [expanded.ids[1], families[10].id, "missing"]) == IndexSet([1, 12]),
+                     "Inserting styles moves selected families and drops absent IDs")
+        let larger = LibraryRowMetrics(previewSize: 72, expanded: showingStyles.expanded, styles: showingStyles.styles)
+        let resized = layout.update(ids: expanded.ids, rowsChanged: false, metrics: larger) {
+            larger.height(for: expanded.entries[$0])
+        }
+        precondition(resized.count == 10_000 && !resized.contains(0) && !resized.contains(3),
+                     "Resizing skips the heading and the dynamically measured row")
         if case .style(_, _, let isLast) = expanded.entries[2] {
             precondition(isLast, "The last style keeps its separator and inset")
         } else { preconditionFailure("Expected final style row") }
@@ -125,7 +155,8 @@ import SwiftUI
         // execute every expensive preview builder before anything is visible.
         let counter = RowCounter()
         state.selection = Set(expanded.ids[1...2])
-        let host = NSHostingView(rootView: LibraryListProbe(rows: expanded, counter: counter, state: state))
+        let host = NSHostingView(rootView: LibraryListProbe(rows: expanded, counter: counter,
+                                                           state: state, metrics: showingStyles))
         host.sizingOptions = []
         host.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
         host.layoutSubtreeIfNeeded()

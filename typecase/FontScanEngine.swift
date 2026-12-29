@@ -81,6 +81,11 @@ nonisolated struct FontScanInput: Sendable {
     let localizedNameCache: [URL: [String: FontNameTable.LocalizedFamily]]
     /// nil requests a full recovery scan; otherwise only these paths are inspected.
     var changedPaths: Set<URL>? = nil
+    /// Registration changes outside the folders watched by TypeCase.
+    var changedInstalledFiles: Set<URL> = []
+    /// Available after the catalog has published a scan for these roots.
+    var previousFolderRecords: [FaceRecord]? = nil
+    var previousFolderTrees: [FontFolderNode]? = nil
 }
 
 nonisolated struct FontScanOutput: Sendable {
@@ -108,7 +113,7 @@ actor FontScanEngine {
 
     /// The font file names each provider's app records, reread only when a
     /// manifest's modification date changes.
-    private func providerManifestNames() -> [String: Set<String>] {
+    func providerManifestNames() -> [String: Set<String>] {
         var result: [String: Set<String>] = [:]
         for provider in FontProviderRegistry.all where !provider.manifestURLs.isEmpty {
             let stamp: [Date?] = provider.manifestURLs.map { url in
@@ -125,7 +130,17 @@ actor FontScanEngine {
         return result
     }
 
-    func scan(_ input: FontScanInput) -> FontScanOutput {
+    nonisolated struct InitialScan: Sendable {
+        let manifestNames: [String: Set<String>]
+        var batches: [InstalledBatch] = []
+    }
+
+    nonisolated struct InstalledBatch: Sendable {
+        let records: [FaceRecord]
+        let names: [URL: [String: FontNameTable.LocalizedFamily]]
+    }
+
+    func scan(_ input: FontScanInput, initial: InitialScan? = nil) -> FontScanOutput {
         var nameCache = input.localizedNameCache
         let manifestNames = providerManifestNames()
         // Distinct bookmarks can resolve to the same directory after a move.
@@ -207,12 +222,6 @@ actor FontScanEngine {
                 collect(path)
             }
         }
-        let filesByRoot = Dictionary(uniqueKeysWithValues: roots.map { root in
-            let components = root.standardizedFileURL.pathComponents
-            return (root, currentStamps.keys.filter { $0.pathComponents.starts(with: components) }
-                .sorted { $0.path < $1.path })
-        })
-
         // A record's source depends on the provider manifests, so a changed
         // manifest reparses every file instead of reusing stale sources.
         let manifestsChanged = input.previousManifestNames.map { $0 != manifestNames } ?? false
@@ -231,12 +240,22 @@ actor FontScanEngine {
         changed.sort { $0.path < $1.path }
         removed.sort { $0.path < $1.path }
 
-        // A changed or removed file invalidates its localized name mapping.
-        for url in changed { nameCache.removeValue(forKey: url) }
-        for url in removed {
-            nameCache.removeValue(forKey: url)
-            files.removeValue(forKey: url)
+        // A recovery scan still checks every stamp and manifest. If those and
+        // the installed list match, reuse the published order and trees too.
+        let sameSeeds = input.installedSeeds == input.previousInstalledSeeds
+        let touchedURLs = Set(changed + removed).union(input.changedInstalledFiles)
+        if sameSeeds, roots == input.previousRoots, !manifestsChanged, touchedURLs.isEmpty,
+           let records = input.previousFolderRecords, let trees = input.previousFolderTrees {
+            return FontScanOutput(
+                installedRecords: input.previousInstalledRecords, folderRecords: records,
+                files: files, localizedNameCache: nameCache, changedFiles: [], invalidatedFiles: [],
+                folderTrees: trees, manifestNames: manifestNames, hasChanges: false
+            )
         }
+
+        // A changed or removed file invalidates its localized name mapping.
+        for url in touchedURLs { nameCache.removeValue(forKey: url) }
+        for url in removed { files.removeValue(forKey: url) }
         // Each file reads only its own name table, so files parse independently.
         let stamps = currentStamps
         let parsedFiles = Self.concurrentMap(changed) { url in
@@ -254,44 +273,45 @@ actor FontScanEngine {
             if let names = parsed.names { nameCache[url] = names }
         }
 
-        let installedChanged = Set(input.previousInstalledSeeds) != Set(input.installedSeeds)
+        let previousSeeds = Set(input.previousInstalledSeeds)
+        let installedChanged = !sameSeeds && previousSeeds != Set(input.installedSeeds)
         let rootsChanged = input.previousRoots != roots
-        let hasChanges = installedChanged || rootsChanged || manifestsChanged
-            || !changed.isEmpty || !removed.isEmpty
+        let hasChanges = installedChanged || rootsChanged || manifestsChanged || !touchedURLs.isEmpty
 
         // Reuse installed records independently. A local file change must not
         // force metadata extraction for unrelated installed faces.
-        let previousSeeds = Set(input.previousInstalledSeeds)
         let previousByName = Dictionary(input.previousInstalledRecords.map {
             ($0.face.postScriptName, $0)
         }, uniquingKeysWith: { first, _ in first })
-        let touchedURLs = Set(changed + removed)
         var touchedNames: Set<String> = []
         for url in touchedURLs {
             touchedNames.formUnion(input.previousFiles[url]?.descriptorNames ?? [])
             touchedNames.formUnion(files[url]?.descriptorNames ?? [])
+            // A newly registered copy can take over an existing name even
+            // while the old file remains in place and has the same stamp.
+            if input.changedInstalledFiles.contains(url), files[url] == nil,
+               let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] {
+                touchedNames.formUnion(descriptors.compactMap { Self.attribute($0, key: kCTFontNameAttribute) })
+            }
         }
         let seedsToParse = input.installedSeeds.filter { seed in
             guard !manifestsChanged, previousSeeds.contains(seed),
                   let record = previousByName[seed.postScriptName] else { return true }
+            guard !touchedURLs.isEmpty else { return false }
             return touchedNames.contains(seed.postScriptName)
                 || record.face.fileURL.map { touchedURLs.contains($0.standardizedFileURL) } == true
         }
-        let chunks = stride(from: 0, to: seedsToParse.count, by: Self.installedChunkSize).map {
-            seedsToParse[$0..<min($0 + Self.installedChunkSize, seedsToParse.count)]
-        }
-        let knownNames = nameCache
-        let parsedChunks = Self.concurrentMap(chunks) { chunk in
-            var chunkNames = knownNames
-            let records = chunk.compactMap { seed in
-                Self.makeRecord(
-                    descriptor: CTFontDescriptorCreateWithNameAndSize(seed.postScriptName as CFString, 0),
-                    fallbackURL: nil, fallbackFamily: seed.family,
-                    fallbackStyle: seed.styleName, fallbackWeight: seed.weight,
-                    managed: false, manifestNames: manifestNames, nameCache: &chunkNames
-                )
+        let parsedChunks: [InstalledBatch]
+        if let initial, previousSeeds.isEmpty, initial.manifestNames == manifestNames {
+            parsedChunks = initial.batches
+        } else {
+            let chunks = stride(from: 0, to: seedsToParse.count, by: Self.installedChunkSize).map {
+                seedsToParse[$0..<min($0 + Self.installedChunkSize, seedsToParse.count)]
             }
-            return (records: records, names: chunkNames)
+            let knownNames = nameCache
+            parsedChunks = Self.concurrentMap(chunks) { chunk in
+                Self.parseInstalled(chunk, manifestNames: manifestNames, knownNames: knownNames)
+            }
         }
         let parsedByName = Dictionary(parsedChunks.flatMap(\.records).map {
             ($0.face.postScriptName, $0)
@@ -303,6 +323,11 @@ actor FontScanEngine {
         }
         for parsed in parsedChunks { nameCache.merge(parsed.names) { current, _ in current } }
 
+        let filesByRoot = Dictionary(uniqueKeysWithValues: roots.map { root in
+            let components = root.standardizedFileURL.pathComponents
+            return (root, currentStamps.keys.filter { $0.pathComponents.starts(with: components) }
+                .sorted { $0.path < $1.path })
+        })
         var folderRecords: [FaceRecord] = []
         for root in roots {
             for url in filesByRoot[root] ?? [] {
@@ -333,7 +358,22 @@ actor FontScanEngine {
 
     /// Installed faces parsed per task. Large enough to amortize a chunk's
     /// name cache, small enough to spread the work across every core.
-    private static let installedChunkSize = 64
+    static let installedChunkSize = 64
+
+    nonisolated static func parseInstalled(
+        _ seeds: ArraySlice<InstalledFaceSeed>, manifestNames: [String: Set<String>],
+        knownNames: [URL: [String: FontNameTable.LocalizedFamily]] = [:]
+    ) -> InstalledBatch {
+        var names: [URL: [String: FontNameTable.LocalizedFamily]] = [:]
+        let records = seeds.compactMap { seed in
+            makeRecord(
+                descriptor: CTFontDescriptorCreateWithNameAndSize(seed.postScriptName as CFString, 0),
+                fallbackFamily: seed.family, fallbackStyle: seed.styleName, fallbackWeight: seed.weight,
+                managed: false, manifestNames: manifestNames, nameCache: &names, knownNames: knownNames
+            )
+        }
+        return InstalledBatch(records: records, names: names)
+    }
 
     /// Maps the elements on every core, keeping their order.
     nonisolated private static func concurrentMap<Element: Sendable, Result: Sendable>(
@@ -385,7 +425,8 @@ actor FontScanEngine {
         fallbackWeight: Int = 5,
         managed: Bool,
         manifestNames: [String: Set<String>],
-        nameCache: inout [URL: [String: FontNameTable.LocalizedFamily]]
+        nameCache: inout [URL: [String: FontNameTable.LocalizedFamily]],
+        knownNames: [URL: [String: FontNameTable.LocalizedFamily]] = [:]
     ) -> FaceRecord? {
         let family = attribute(descriptor, key: kCTFontFamilyNameAttribute) ?? fallbackFamily
         let name = attribute(descriptor, key: kCTFontNameAttribute)
@@ -398,9 +439,9 @@ actor FontScanEngine {
             return nil
         }
         let manufacturer = CTFontCopyName(font, kCTFontManufacturerNameKey) as String? ?? "Unknown"
-        let descriptorURL = CTFontDescriptorCopyAttribute(descriptor, kCTFontURLAttribute) as? URL
-        let fontURL = CTFontCopyAttribute(font, kCTFontURLAttribute) as? URL
-        let url = fallbackURL ?? descriptorURL ?? fontURL
+        let url = fallbackURL
+            ?? (CTFontDescriptorCopyAttribute(descriptor, kCTFontURLAttribute) as? URL)
+            ?? (CTFontCopyAttribute(font, kCTFontURLAttribute) as? URL)
         let source = fontSource(url: url, manufacturer: manufacturer, managed: managed, manifestNames: manifestNames)
         let languageCodes = CTFontDescriptorCopyAttribute(descriptor, kCTFontLanguagesAttribute) as? [String] ?? []
         let declaredLanguages = FontLanguage.detected(in: languageCodes)
@@ -410,7 +451,7 @@ actor FontScanEngine {
         // font with a Japanese alias name is told apart this way.
         let localization = declaredLanguages.isEmpty
             ? nil
-            : localizedFamily(for: url, family: family, nameCache: &nameCache)
+            : localizedFamily(for: url, family: family, nameCache: &nameCache, knownNames: knownNames)
         let languages = localization.flatMap { $0.designLanguages.isEmpty ? nil : $0.designLanguages }
             ?? declaredLanguages
         let localizedNames = (localization?.names ?? [:]).filter { languages.contains($0.key) }
@@ -446,11 +487,12 @@ actor FontScanEngine {
     nonisolated private static func localizedFamily(
         for url: URL?,
         family: String,
-        nameCache: inout [URL: [String: FontNameTable.LocalizedFamily]]
+        nameCache: inout [URL: [String: FontNameTable.LocalizedFamily]],
+        knownNames: [URL: [String: FontNameTable.LocalizedFamily]]
     ) -> FontNameTable.LocalizedFamily? {
         guard let url else { return nil }
         let mapping: [String: FontNameTable.LocalizedFamily]
-        if let cached = nameCache[url] {
+        if let cached = nameCache[url] ?? knownNames[url] {
             mapping = cached
         } else {
             mapping = FontNameTable.localizedFamilies(inFontAt: url)

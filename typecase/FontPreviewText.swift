@@ -80,6 +80,13 @@ struct FontPreviewText: View {
 
 extension EnvironmentValues {
     @Entry var isColumnRevealing = false
+    @Entry var specimenViewport: SpecimenViewport? = nil
+}
+
+/// A table-local measurement, like the frame used for inspector transitions.
+/// Recording a draw must not invalidate the table or the other visible rows.
+@MainActor final class SpecimenViewport {
+    var last: CachedSpecimenLine.Viewport?
 }
 
 /// Cached image keeps Core Text from re-rasterizing on every live-resize
@@ -114,6 +121,10 @@ private struct CachedLineSpecimen: View {
             GeometryReader { proxy in
                 let available = proxy.size.width
                 let height = proxy.size.height
+                let _ = environment.specimenViewport?.last = CachedSpecimenLine.Viewport(
+                    width: available, height: height, red: ink.red, green: ink.green,
+                    blue: ink.blue, alpha: ink.opacity, scale: scale
+                )
                 if let cgImage = layout.image(
                     fitting: available, height: height,
                     red: ink.red, green: ink.green, blue: ink.blue, alpha: ink.opacity, scale: scale

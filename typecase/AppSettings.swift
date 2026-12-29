@@ -236,6 +236,7 @@ final class AppSettings {
 
     /// The stored adjustments of a family's faces, omitting unchanged faces.
     func variationValues(for faces: [FontFace]) -> [FontFace.ID: [UInt32: Double]] {
+        guard !variableAxes.isEmpty else { return [:] }
         var result: [FontFace.ID: [UInt32: Double]] = [:]
         for face in faces {
             let values = variationValues(for: face.postScriptName)

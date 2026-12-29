@@ -75,7 +75,8 @@ struct ContentView: View {
                     }
             } library: {
                 LiveColumnSplit(trailingWidth: { inspectorLiveWidth(available: geometry.size.width) }) {
-                    FontLibraryView(catalog: catalog, viewState: viewState)
+                    FontLibraryView(catalog: catalog, viewState: viewState,
+                                    showsInspector: inspectorReveal.isSettledVisible && !inspectorCovered)
                         .equatable()
                 } trailing: {
                     InspectorColumn(
@@ -1418,6 +1419,7 @@ private struct LibraryLoadingOverlay: View {
 struct FontLibraryView: View, Equatable {
     @Bindable var catalog: FontCatalog
     @Bindable var viewState: LibraryViewState
+    var showsInspector = false
     var similarityContext: SimilarityPanelContext? = nil
     var panelOwner: LibraryViewState? = nil
     var headerInset: CGFloat = LibraryPanel.headerHeight
@@ -1427,6 +1429,7 @@ struct FontLibraryView: View, Equatable {
     // invalidate the list directly.
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.catalog === rhs.catalog && lhs.viewState === rhs.viewState
+            && lhs.showsInspector == rhs.showsInspector
             && lhs.similarityContext === rhs.similarityContext
             && lhs.panelOwner === rhs.panelOwner && lhs.headerInset == rhs.headerInset
     }
@@ -1443,6 +1446,7 @@ struct FontLibraryView: View, Equatable {
     @State private var revealedSelection: LibrarySelection?
     /// Moves the rows when a filter or the preview text hides or shows fonts.
     @State private var rowMotion = LibraryRowMotionState()
+    @State private var specimenViewport = SpecimenViewport()
     /// Families whose styles are shown. Several can stay open at once so
     /// styles of different families can be selected together.
     @State private var expandedFamilyIDs: Set<FontFamily.ID> = []
@@ -1467,7 +1471,7 @@ struct FontLibraryView: View, Equatable {
 
     /// A family's own row; when expanded as a style list, its styles follow
     /// as rows of their own.
-    private func familyRowView(_ family: FontFamily, among families: [FontFamily]) -> some View {
+    private func familyRowView(_ family: FontFamily, among families: [FontFamily], isSelected: Bool) -> some View {
         FontFamilyRow(
             family: family,
             isExpanded: expandedFamilyIDs.contains(family.id),
@@ -1475,7 +1479,7 @@ struct FontLibraryView: View, Equatable {
             previewText: settings.effectivePreviewText(for: family, entered: viewState.listPreviewText),
             previewSize: settings.previewSize,
             previewTextColor: settings.previewTextColor,
-            isSelected: viewState.selection.contains(family.id),
+            isSelected: isSelected,
             selectionTint: selectionTint,
             leadsStyleRows: !styleRows(of: family).isEmpty,
             groupVeilColor: groupVeilColor,
@@ -1514,14 +1518,14 @@ struct FontLibraryView: View, Equatable {
     }
 
     /// The selectable style rows of an expanded family, below its own row.
-    private func styleRowView(family: FontFamily, face: FontFace, isLast: Bool) -> some View {
+    private func styleRowView(family: FontFamily, face: FontFace, isLast: Bool, selected: Set<FontFamily.ID>) -> some View {
         let id = StyleSelectionID.make(familyID: family.id, face: face)
         // Neighbouring selected styles join into one veil.
         let faces = styleRows(of: family)
         let index = faces.firstIndex { $0.id == face.id }
         func isSelected(at offset: Int) -> Bool {
             guard let index, faces.indices.contains(index + offset) else { return false }
-            return viewState.selection.contains(StyleSelectionID.make(familyID: family.id, face: faces[index + offset]))
+            return selected.contains(StyleSelectionID.make(familyID: family.id, face: faces[index + offset]))
         }
         return FontStyleRow(
             family: family,
@@ -1530,8 +1534,8 @@ struct FontLibraryView: View, Equatable {
             previewText: settings.effectivePreviewText(for: family, entered: viewState.listPreviewText),
             previewSize: settings.previewSize,
             previewTextColor: settings.previewTextColor,
-            isSelected: viewState.selection.contains(id),
-            isFamilySelected: viewState.selection.contains(family.id),
+            isSelected: selected.contains(id),
+            isFamilySelected: selected.contains(family.id),
             isPreviousSelected: isSelected(at: -1),
             isNextSelected: isSelected(at: 1),
             isLast: isLast,
@@ -1561,6 +1565,16 @@ struct FontLibraryView: View, Equatable {
         }
     }
 
+    private func prefetchSpecimen(_ row: FontLibraryRow) async {
+        guard let viewport = specimenViewport.last, viewport.width > 0,
+              case .family(let family) = row, !expandedFamilyIDs.contains(family.id),
+              similarityContext == nil, let face = family.previewFace,
+              settings.variationValues(for: face) == nil else { return }
+        let text = settings.effectivePreviewText(for: family, entered: viewState.listPreviewText)
+        guard !text.contains(where: { $0.isNewline }) else { return }
+        await CachedSpecimenLine.prefetch(text: text, face: face, size: settings.previewSize, viewport: viewport)
+    }
+
     private var tableAppearance: NSAppearance? {
         settings.previewBackgroundColor.flatMap {
             NSAppearance(named: $0.specimenColorScheme == .dark ? .darkAqua : .aqua)
@@ -1571,11 +1585,13 @@ struct FontLibraryView: View, Equatable {
     private var presentedContent: some View {
         if let output = viewState.presentedOutput {
             if isMixedSection {
-                mixedPairsContent(pairs: output.mixedPairs)
+                mixedPairsContent(pairs: output.mixedPairs, rowIDs: output.ids)
             } else if output.families.isEmpty {
                 emptyState(output: output)
             } else {
                 let rows = viewState.rows(for: output, expanded: expandedFamilyIDs, styles: styleListFamilyIDs)
+                let metrics = LibraryRowMetrics(previewSize: settings.previewSize,
+                                                expanded: expandedFamilyIDs, styles: styleListFamilyIDs)
                 let noSimilar = similarityContext != nil
                     && output.ids.allSatisfy { $0 == similarityContext?.anchor.familyID }
                 LibraryTableView(
@@ -1590,14 +1606,18 @@ struct FontLibraryView: View, Equatable {
                     hidesSelectionHighlight: selectionTint != nil,
                     isEmphasized: selectionTint == nil,
                     footerNote: noSimilar ? String(localized: "No similar fonts found.") : nil,
-                    fixedHeight: { index in
-                        FontLibraryRowLayout.height(
-                            for: rows.entries[index],
-                            previewSize: settings.previewSize,
-                            expanded: expandedFamilyIDs,
-                            styles: styleListFamilyIDs
-                        )
+                    metrics: metrics,
+                    presentation: LibraryRowPresentation(
+                        revision: output.revision, background: settings.previewBackgroundColor,
+                        selectionTint: selectionTint, activationTint: activationTint,
+                        isColumnRevealing: isColumnRevealing, showsInspector: showsInspector
+                    ),
+                    prefetchRow: { await prefetchSpecimen(rows.entries[$0]) },
+                    prefetchDetails: { index in
+                        guard case .family(let family) = rows.entries[index], let face = family.previewFace else { return }
+                        _ = await catalog.fontMetadata(forPostScriptName: face.postScriptName, fileURL: face.fileURL)
                     },
+                    fixedHeight: { metrics.height(for: rows.entries[$0]) },
                     topRowInset: { rows.entries[$0].isStyle ? 0 : 4 },
                     bottomRowInset: { continuesStyleGroup(rows.entries[$0]) ? 0 : 4 },
                     showsBottomSeparator: { index in
@@ -1605,12 +1625,16 @@ struct FontLibraryView: View, Equatable {
                     },
                     makeRowView: { index in
                         let row = rows.entries[index]
+                        // Capture membership outside the hosted row so it
+                        // doesn't subscribe to every other row's selection.
+                        let selected = viewState.selection
                         FontLibraryRowContent(
                             row: row,
-                            familyContent: { familyRowView($0, among: output.families) },
-                            styleContent: { styleRowView(family: $0, face: $1, isLast: $2) }
+                            familyContent: { familyRowView($0, among: output.families, isSelected: selected.contains($0.id)) },
+                            styleContent: { styleRowView(family: $0, face: $1, isLast: $2, selected: selected) }
                         )
                         .background { AddFeedbackSource(rowID: row.id) }
+                        .environment(\.specimenViewport, row.isStyle ? nil : specimenViewport)
                         .environment(\.activationTint, activationTint)
                         .environment(\.isColumnRevealing, isColumnRevealing)
                         .specimenColorScheme(for: settings.previewBackgroundColor)
@@ -1667,16 +1691,14 @@ struct FontLibraryView: View, Equatable {
                 .allowsHitTesting(false)
             }
         }
-        // A new destination's list is built while still transparent. Building
-        // the native list blocks the main thread, so a fade started in that
-        // same update would finish before its first frame is drawn. Wait a
-        // frame after the list is installed, then fade it in.
+        // Show the initial library as soon as the rows are ready. Subsequent
+        // destinations fade in after the native table has been installed.
         .task(id: presentedSelection) {
             guard revealedSelection != presentedSelection else { return }
-            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
-            if reduceMotion {
+            if revealedSelection == nil || reduceMotion {
                 revealedSelection = presentedSelection
             } else {
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
                 withAnimation(.easeOut(duration: 0.2)) { revealedSelection = presentedSelection }
             }
         }
@@ -1782,13 +1804,7 @@ struct FontLibraryView: View, Equatable {
     private var familySelection: Binding<Set<FontFamily.ID>> {
         Binding(
             get: { viewState.selection.filter { !FontPair.isSelectionID($0) } },
-            set: {
-                viewState.selection = $0
-                if let table = rowMotion.table {
-                    viewState.focusNativeSelection(row: table.selectedRow,
-                                                   selectedRows: table.selectedRowIndexes, rowIDs: visibleIDs)
-                }
-            }
+            set: { viewState.selection = $0 }
         )
     }
 
@@ -1957,25 +1973,18 @@ struct FontLibraryView: View, Equatable {
     private var mixedPairSelection: Binding<Set<FontFamily.ID>> {
         Binding(
             get: { viewState.selection.filter(FontPair.isSelectionID) },
-            set: {
-                viewState.selection = $0
-                if let table = rowMotion.table {
-                    viewState.focusNativeSelection(row: table.selectedRow,
-                                                   selectedRows: table.selectedRowIndexes, rowIDs: visibleIDs)
-                }
-            }
+            set: { viewState.selection = $0 }
         )
     }
 
     // MARK: - Mixed pairs
 
     @ViewBuilder
-    private func mixedPairsContent(pairs: [FontPair]) -> some View {
+    private func mixedPairsContent(pairs: [FontPair], rowIDs: [FontFamily.ID]) -> some View {
         if pairs.isEmpty {
             mixedEmptyState
                 .padding(.bottom, similarityContext == nil ? bottomInset : 0)
         } else {
-            let rowIDs = pairs.map(\.selectionID)
             let rowHeight = 6 + FontLibraryRowLayout.familyHeadingHeight + 10 + settings.previewSize * 1.5 + 6
             LibraryTableView(
                 rowIDs: rowIDs,
@@ -1989,6 +1998,7 @@ struct FontLibraryView: View, Equatable {
                 hidesSelectionHighlight: selectionTint != nil,
                 isEmphasized: selectionTint == nil,
                 footerNote: nil,
+                metrics: LibraryRowMetrics(previewSize: settings.previewSize),
                 fixedHeight: { _ in rowHeight },
                 topRowInset: { _ in 4 },
                 bottomRowInset: { _ in 4 },
@@ -3057,12 +3067,13 @@ private struct FontFamilyRow: View, Equatable {
     }
 
     private var collapsedSpecimen: some View {
-        FontPreviewText(
+        let face = specimenFace ?? family.previewFace
+        return FontPreviewText(
             text: previewText,
-            postScriptName: (specimenFace ?? family.previewFace)?.postScriptName,
-            fileURL: (specimenFace ?? family.previewFace)?.fileURL,
+            postScriptName: face?.postScriptName,
+            fileURL: face?.fileURL,
             size: previewSize,
-            variations: (specimenFace ?? family.previewFace).flatMap { variations[$0.id] },
+            variations: face.flatMap { variations[$0.id] },
             textColor: previewTextColor,
             cachesSingleLine: true
         )
@@ -3542,15 +3553,15 @@ private struct FontInspector: View, Equatable {
 
     /// The size of the inspector's specimen; also the point size the variable
     /// axis values are read at, so the sliders match what the specimen shows.
-    private static let previewSize: CGFloat = 40
+    private static let previewSize = FontCatalog.variableInfoSize
 
     private struct VariableAxesState {
-        let faceID: FontFace.ID
+        let key: GlyphInventoryKey
         let info: VariableFontInfo
     }
 
     private struct MetadataState {
-        let faceID: FontFace.ID?
+        let key: GlyphInventoryKey
         let metadata: FontNameTable.Metadata
     }
 
@@ -3565,6 +3576,12 @@ private struct FontInspector: View, Equatable {
         } else if let pair = catalog.mixedPair(for: viewState.focusedSelection) {
             mixedPairInspector(pair)
         } else if let family = catalog.family(for: viewState.inspectorSelection) {
+            let face = family.previewFace
+            let key = face.map { catalog.glyphInventoryKey(for: $0) }
+            let sample = previewText(for: family)
+            let missingKey = MissingCharactersKey(face: key, text: sample)
+            let activeMetadata = metadata?.key == key ? metadata?.metadata
+                : catalog.cachedMetadata(forPostScriptName: face?.postScriptName, fileURL: face?.fileURL)
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     HStack(alignment: .top, spacing: 8) {
@@ -3609,15 +3626,14 @@ private struct FontInspector: View, Equatable {
                     // The inspector's specimen always follows the system
                     // appearance; the chosen specimen colors paint the list.
                     FontPreviewText(
-                        text: previewText(for: family),
-                        postScriptName: family.previewFace?.postScriptName,
-                        fileURL: family.previewFace?.fileURL,
+                        text: sample,
+                        postScriptName: face?.postScriptName,
+                        fileURL: face?.fileURL,
                         size: Self.previewSize,
                         lines: 2,
-                        variations: settings.variationValues(for: family.previewFace)
+                        variations: settings.variationValues(for: face)
                     )
 
-                    let missingKey = missingCharactersKey(for: family)
                     if let missingCharacters,
                        missingCharacters.key == missingKey,
                        !missingCharacters.characters.isEmpty {
@@ -3627,8 +3643,6 @@ private struct FontInspector: View, Equatable {
                     inspectorDetail(String(localized: "Classification"), family.category.title)
                     inspectorDetail(String(localized: "Language"), family.languageDescription)
                     inspectorDetail(String(localized: "Styles"), "\(family.faces.count)")
-
-                    let activeMetadata = metadata?.faceID == family.previewFace?.id ? metadata?.metadata : nil
 
                     inspectorDetail(String(localized: "Glyphs")) {
                         HStack {
@@ -3647,14 +3661,13 @@ private struct FontInspector: View, Equatable {
                             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
                                 browseGlyphsFrame.rect = $0
                             }
-                            .disabled(family.previewFace == nil)
+                            .disabled(face == nil)
                             .help(String(localized: "Show every character this font can display"))
                         }
                     }
 
-                    if let face = family.previewFace,
-                       let variableAxes,
-                       variableAxes.faceID == face.id,
+                    if let face, let variableAxes,
+                       variableAxes.key == key,
                        !variableAxes.info.axes.isEmpty {
                         variableAxesSection(face: face, info: variableAxes.info)
                     }
@@ -3671,37 +3684,24 @@ private struct FontInspector: View, Equatable {
                 }
                 .padding(20)
             }
-            .task(id: InspectorSettledKey(isSettled: isSettled, value: missingCharactersKey(for: family))) {
+            .task(id: InspectorSettledKey(isSettled: isSettled, value: missingKey)) {
                 guard isSettled else { return }
-                let key = missingCharactersKey(for: family)
-                let text = previewText(for: family)
-                // Clear while checking so the notice never describes the
-                // previously selected font.
-                if missingCharacters?.key != key { missingCharacters = nil }
-                let missing = await catalog.missingCharacters(in: text, for: family)
-                guard !Task.isCancelled else { return }
-                missingCharacters = MissingCharactersState(key: key, characters: missing)
+                let missing = await catalog.missingCharacters(in: sample, for: family)
+                guard !Task.isCancelled, !missing.isEmpty else { return }
+                missingCharacters = MissingCharactersState(key: missingKey, characters: missing)
             }
-            .task(id: InspectorSettledKey(isSettled: isSettled, value: family.id)) {
-                guard isSettled else { return }
-                let face = family.previewFace
-                if variableAxes?.faceID != face?.id { variableAxes = nil }
-                let info = await catalog.variableInfo(for: family, size: Self.previewSize)
-                guard !Task.isCancelled else { return }
-                variableAxes = face.flatMap { face in
-                    info.map { VariableAxesState(faceID: face.id, info: $0) }
-                }
+            .task(id: InspectorSettledKey(isSettled: isSettled, value: key)) {
+                guard isSettled, let face, let key, variableAxes?.key != key else { return }
+                guard let info = await catalog.variableInfo(for: face), !Task.isCancelled else { return }
+                variableAxes = VariableAxesState(key: key, info: info)
             }
-            .task(id: InspectorSettledKey(isSettled: isSettled, value: family.id)) {
-                guard isSettled else { return }
-                let face = family.previewFace
-                if metadata?.faceID != face?.id { metadata = nil }
+            .task(id: InspectorSettledKey(isSettled: isSettled, value: key)) {
+                guard isSettled, activeMetadata == nil, let face, let key else { return }
                 let loaded = await catalog.fontMetadata(
-                    forPostScriptName: face?.postScriptName,
-                    fileURL: face?.fileURL
+                    forPostScriptName: face.postScriptName, fileURL: face.fileURL
                 )
-                guard !Task.isCancelled else { return }
-                metadata = loaded.map { MetadataState(faceID: face?.id, metadata: $0) }
+                guard !Task.isCancelled, let loaded else { return }
+                metadata = MetadataState(key: key, metadata: loaded)
             }
         } else {
             ContentUnavailableView(String(localized: "Select a font"), systemImage: "textformat")
@@ -3896,10 +3896,6 @@ private struct FontInspector: View, Equatable {
         value.rounded() == value ? String(Int(value)) : String(format: "%.1f", value)
     }
 
-    private func missingCharactersKey(for family: FontFamily) -> MissingCharactersKey {
-        MissingCharactersKey(familyID: family.id, text: previewText(for: family))
-    }
-
     private func previewText(for family: FontFamily) -> String {
         settings.effectivePreviewText(for: family, entered: viewState.previewText)
     }
@@ -3928,7 +3924,7 @@ private struct FontInspector: View, Equatable {
 /// Re-checks the inspector's missing characters only when the font or the
 /// preview text changes.
 private struct MissingCharactersKey: Equatable {
-    let familyID: String
+    let face: GlyphInventoryKey?
     let text: String
 }
 

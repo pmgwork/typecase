@@ -44,37 +44,36 @@ nonisolated enum FontLanguage: String, CaseIterable, Hashable, Identifiable, Cod
         }
     }
 
-    /// Whether a `kCTFontLanguagesAttribute` entry names this language's
-    /// script. Core Text reports BCP 47 tags, but legacy fonts use the older
-    /// `zh-CN`/`zh-TW` spellings, so both are recognized.
-    func matches(coreTextLanguage code: String) -> Bool {
-        let code = code.lowercased()
-        switch self {
-        case .japanese:
-            return code == "ja" || code.hasPrefix("ja-")
-        case .simplifiedChinese:
-            return code == "zh-hans" || code.hasPrefix("zh-hans-")
-                || code == "zh-cn" || code == "zh-sg"
-        case .traditionalChinese:
-            return code == "zh-hant" || code.hasPrefix("zh-hant-")
-                || code == "zh-tw" || code == "zh-hk" || code == "zh-mo"
-        case .korean:
-            return code == "ko" || code.hasPrefix("ko-")
-        case .latin:
-            return false
-        }
-    }
-
     /// The CJK languages a font declares. A bare `zh` carries no script
     /// sub-tag; it counts as Simplified only when the font does not also
     /// declare a Traditional script, so a Traditional-only font does not match
     /// both. Accepts Core Text language lists and `meta` design languages.
     static func detected(in codes: [String]) -> Set<FontLanguage> {
-        let codes = codes.map { $0.lowercased() }
-        var languages = Set(previewPriority.filter { language in
-            codes.contains { language.matches(coreTextLanguage: $0) }
-        })
-        if !languages.contains(.traditionalChinese), codes.contains("zh") {
+        var languages: Set<FontLanguage> = []
+        var bareChinese = false
+        // Most entries in a Core Text language list aren't CJK. Only fold
+        // plausible tags, and inspect each tag once even on multilingual faces.
+        for tag in codes {
+            switch tag.utf8.first {
+            case UInt8(ascii: "J"), UInt8(ascii: "j"), UInt8(ascii: "K"), UInt8(ascii: "k"),
+                 UInt8(ascii: "Z"), UInt8(ascii: "z"): break
+            default: continue
+            }
+            let code = tag.lowercased()
+            if code == "ja" || code.hasPrefix("ja-") {
+                languages.insert(.japanese)
+            } else if code == "ko" || code.hasPrefix("ko-") {
+                languages.insert(.korean)
+            } else if code == "zh" {
+                bareChinese = true
+            } else if code == "zh-hans" || code.hasPrefix("zh-hans-") || code == "zh-cn" || code == "zh-sg" {
+                languages.insert(.simplifiedChinese)
+            } else if code == "zh-hant" || code.hasPrefix("zh-hant-")
+                        || code == "zh-tw" || code == "zh-hk" || code == "zh-mo" {
+                languages.insert(.traditionalChinese)
+            }
+        }
+        if bareChinese, !languages.contains(.traditionalChinese) {
             languages.insert(.simplifiedChinese)
         }
         return languages

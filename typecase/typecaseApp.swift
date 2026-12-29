@@ -11,7 +11,7 @@ import SwiftUI
 @main
 struct typecaseApp: App {
     @StateObject private var updater = AppUpdater()
-    @State private var catalog = FontCatalog()
+    @State private var catalog = FontCatalog(preloadSnapshot: true)
     @State private var settings = AppSettings()
     @StateObject private var mixedPairDraft = MixedPairDraft()
 
